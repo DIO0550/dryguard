@@ -164,20 +164,55 @@ fn segment_of(pattern: &str, segment: &str) -> Result<PatternSegment, DomainPatt
 
 /// glob の段の並びが、パスの段の並びに当たるか。
 fn segments_match(segments: &[PatternSegment], components: &[&str]) -> bool {
-    let Some((segment, rest_segments)) = segments.split_first() else {
-        return components.is_empty();
-    };
+    let mut remaining = components;
+    for (index, segment) in segments.iter().enumerate() {
+        let pieces = match segment {
+            PatternSegment::AnyDepth => {
+                return segments_match_after_any_depth(&segments[index + 1..], remaining);
+            }
+            PatternSegment::Name(pieces) => pieces,
+        };
+        let Some((component, rest)) = remaining.split_first() else {
+            return false;
+        };
+        if !name_matches(pieces, component) {
+            return false;
+        }
+        remaining = rest;
+    }
+    remaining.is_empty()
+}
 
-    match segment {
-        PatternSegment::AnyDepth => (0..=components.len())
-            .any(|skipped| segments_match(rest_segments, &components[skipped..])),
-        PatternSegment::Name(pieces) => {
-            let Some((component, rest_components)) = components.split_first() else {
-                return false;
-            };
-            name_matches(pieces, component) && segments_match(rest_segments, rest_components)
+/// 最初の `**` とその後ろの `segments` を、残った `components` に照合する。
+///
+/// パスの各接頭辞に当たるかだけを持つので、異なる `**` の割り当てで同じ照合状態を
+/// 再探索しない。名前の照合を除けば、パターンの 1 段ごとの状態更新は
+/// パスの段数 + 1 に比例する時間が上限。
+fn segments_match_after_any_depth(segments: &[PatternSegment], components: &[&str]) -> bool {
+    if segments.is_empty() {
+        return true;
+    }
+
+    // 最初の `**` は、0 段からパスの残り全部までのどの接頭辞にも当たる。
+    let mut reachable = vec![true; components.len() + 1];
+    for segment in segments {
+        match segment {
+            PatternSegment::AnyDepth => {
+                let Some(first) = reachable.iter().position(|&matches| matches) else {
+                    return false;
+                };
+                reachable[first..].fill(true);
+            }
+            PatternSegment::Name(pieces) => {
+                // 1 段短い接頭辞の更新前の値を読むため、後ろから書き換える。
+                for (index, component) in components.iter().enumerate().rev() {
+                    reachable[index + 1] = reachable[index] && name_matches(pieces, component);
+                }
+                reachable[0] = false;
+            }
         }
     }
+    reachable[components.len()]
 }
 
 /// `*` で区切った綴りの並びが、段の名前 1 つに当たるか。
@@ -488,6 +523,77 @@ mod tests {
                 &["src/**/invoice*.ts"],
                 "/repo/src/services/invoiceService.ts"
             ),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_adjacent_any_depths_match_zero_or_more_directories() {
+        let patterns = &["src/**/**/invoice.ts"];
+
+        assert_eq!(
+            billing_by(patterns, "src/invoice.ts"),
+            Some("billing".to_owned())
+        );
+        assert_eq!(
+            billing_by(patterns, "src/billing/tax/invoice.ts"),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_separated_any_depths_can_match_a_later_occurrence_of_a_named_directory() {
+        assert_eq!(
+            billing_by(
+                &["src/**/billing/issued/**/invoice*.ts"],
+                "src/billing/draft/billing/issued/2026/invoiceMay.ts"
+            ),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_separated_any_depths_still_require_a_match_to_the_end_of_the_path() {
+        let patterns = &["src/**/billing/**/report"];
+
+        assert_eq!(billing_by(patterns, "src/billing/report/notes.md"), None);
+        assert_eq!(
+            billing_by(patterns, "src/billing/report"),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_a_later_any_depth_does_not_skip_a_required_named_directory() {
+        let patterns = &["src/**/billing/**/report"];
+
+        assert_eq!(billing_by(patterns, "src/inventory/report"), None);
+        assert_eq!(
+            billing_by(patterns, "src/inventory/billing/report"),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_any_depths_match_an_empty_remainder_but_a_named_segment_does_not() {
+        assert_eq!(
+            billing_by(&["src/billing/**/**"], "src/billing"),
+            Some("billing".to_owned())
+        );
+        assert_eq!(
+            billing_by(&["src/billing/**/**/invoice.ts"], "src/billing"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_pattern_without_any_depth_requires_exactly_the_named_path() {
+        let patterns = &["src/billing/report"];
+
+        assert_eq!(billing_by(patterns, "src/billing"), None);
+        assert_eq!(billing_by(patterns, "src/billing/report/notes.md"), None);
+        assert_eq!(
+            billing_by(patterns, "src/billing/report"),
             Some("billing".to_owned())
         );
     }
