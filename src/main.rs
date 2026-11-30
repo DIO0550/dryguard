@@ -22,7 +22,7 @@ use dryguard::classification::{ConfiguredThresholds, classification_of};
 use dryguard::cli::{Cli, Command, CommonOptions, FailOn, LanguageOption, OutputFormat};
 use dryguard::codebase::SourceLanguage;
 use dryguard::codebase::diff::{DiffSides, DiffTarget};
-use dryguard::config::{ExemptionMatch, FailOnExemptions, configuration_of};
+use dryguard::config::{FailOnExemptions, configuration_of};
 use dryguard::domain_declaration::DomainDeclarations;
 use dryguard::location::Location;
 use dryguard::lsp::ServerCommand;
@@ -334,24 +334,11 @@ fn report_walked(
     };
     println!("{report}");
 
-    let pairs = scan.candidate_pairs();
-    let matches = exemptions
-        .filter(|exemptions| options.fail_on.is_some() && !exemptions.is_empty())
-        .map(|exemptions| {
-            exemptions.matches_for(
-                pairs
-                    .iter()
-                    .map(|pair| [pair.location_a(), pair.location_b()]),
-            )
-        })
-        .unwrap_or_default();
-    let verdicts = pairs.iter().enumerate().filter_map(|(index, pair)| {
-        let exemption = matches
-            .get(index)
-            .copied()
-            .unwrap_or(ExemptionMatch::Unlisted);
-        verdict_that_counts(pair, exemption)
-    });
+    let exemptions = exemptions.filter(|listed| !listed.is_empty());
+    let verdicts = scan
+        .candidate_pairs()
+        .iter()
+        .filter_map(|pair| verdict_that_counts(pair, scan, exemptions));
     exit_code_of(
         options.fail_on,
         verdicts,
@@ -360,23 +347,25 @@ fn report_walked(
 }
 
 /// 除外は `check` の失敗条件だけを変える。分類そのものと LSP の成否は変えない。
-fn verdict_that_counts(pair: &CandidatePair, exemption: ExemptionMatch<'_>) -> Option<Verdict> {
+fn verdict_that_counts(
+    pair: &CandidatePair,
+    scan: &Scan,
+    exemptions: Option<&FailOnExemptions>,
+) -> Option<Verdict> {
     let verdict = pair.classification().verdict();
     if verdict != Verdict::DoNotExtract {
         return Some(verdict);
     }
     let (left, right) = (pair.location_a(), pair.location_b());
-    match exemption {
-        ExemptionMatch::Unlisted => Some(verdict),
-        ExemptionMatch::Unique(reason) => {
-            eprintln!("--fail-on の除外: {left} <-> {right}: {reason}");
-            None
-        }
-        ExemptionMatch::Ambiguous => {
-            eprintln!("--fail-on の除外を適用できません（位置が一意でない）: {left} <-> {right}");
-            Some(verdict)
-        }
+    let Some(reason) = exemptions.and_then(|listed| listed.reason_for([left, right])) else {
+        return Some(verdict);
+    };
+    if scan.has_ambiguous_start(left) || scan.has_ambiguous_start(right) {
+        eprintln!("--fail-on の除外を適用できません（位置が一意でない）: {left} <-> {right}");
+        return Some(verdict);
     }
+    eprintln!("--fail-on の除外: {left} <-> {right}: {reason}");
+    None
 }
 
 /// 候補ペアの Stage 2 を LSP に尋ね切れたか。

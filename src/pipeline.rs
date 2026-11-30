@@ -4,7 +4,7 @@
 //! `syntax` は I/O を持たないので、読んだ結果を渡す形になる
 //! （rules/coding.md 禁止事項 / rules/architecture.md「3 ステージのパイプライン」）。
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -25,6 +25,7 @@ use crate::codebase::diff::{ChangedLines, DiffError, DiffSides, DiffTarget};
 use crate::codebase::index::IndexSources;
 use crate::codebase::{CodebaseError, SourceLanguage, source_of, source_paths_of};
 use crate::domain_declaration::{AmbiguousDomain, DomainDeclarations, DomainName};
+use crate::line_number::LineNumber;
 use crate::location::Location;
 use crate::lsp::{
     Client, ClientError, DocumentError, ProjectMembershipOutcome, ProjectRoot, ServerCommand,
@@ -1531,6 +1532,7 @@ fn scan_with_servers(
     let mut chunks: Vec<ScannedChunk> = Vec::new();
     let mut skipped_files = Vec::new();
     let mut unchunkable = Vec::new();
+    let mut ambiguous_chunk_starts = BTreeMap::new();
     let mut excluded_test_function_count = 0;
     let mut undersized_chunk_count = 0;
 
@@ -1551,6 +1553,12 @@ fn scan_with_servers(
                 .iter()
                 .map(|start| Location::new(path.clone(), *start)),
         );
+        if matches!(scope, ScanScope::Changes { .. }) {
+            let ambiguous = ambiguous_starts_of(&chunked_file.chunks);
+            if !ambiguous.is_empty() {
+                ambiguous_chunk_starts.insert(path.clone(), ambiguous);
+            }
+        }
         // 小さすぎるチャンクはチャンクではあるが、候補列挙に入れない。`compare` は
         // 位置を名指しするのでここを通らず、小さくても比べる
         let (undersized, comparable): (Vec<&Chunk>, Vec<&Chunk>) = chunked_file
@@ -1580,6 +1588,7 @@ fn scan_with_servers(
             file_count,
             skipped_files,
             unchunkable,
+            ambiguous_chunk_starts,
             excluded_test_function_count,
             undersized_chunk_count,
             changed_chunk_count,
@@ -1591,6 +1600,19 @@ fn scan_with_servers(
 struct ChunkedFile {
     chunks: FileChunks,
     source: Arc<str>,
+}
+
+/// 差分・サイズ・類似度で絞る前に、複数の関数を指しうる開始行を集める。
+/// 切り出せなかった関数の位置も、同じ行の別関数と区別できない場合は数える。
+fn ambiguous_starts_of(chunks: &FileChunks) -> BTreeSet<LineNumber> {
+    let mut seen = HashSet::new();
+    chunks
+        .chunks()
+        .iter()
+        .map(|chunk| chunk.lines().start())
+        .chain(chunks.unparsable_starts().iter().copied())
+        .filter(|start| !seen.insert(*start))
+        .collect()
 }
 
 struct PreparedFile {
@@ -1771,6 +1793,7 @@ struct ScanInputs {
     file_count: usize,
     skipped_files: Vec<SkippedFile>,
     unchunkable: Vec<Location>,
+    ambiguous_chunk_starts: BTreeMap<PathBuf, BTreeSet<LineNumber>>,
     excluded_test_function_count: usize,
     undersized_chunk_count: usize,
     changed_chunk_count: Option<usize>,
@@ -1841,6 +1864,7 @@ fn scan_of_chunks(
         pruned_pair_count,
         skipped_files: inputs.skipped_files,
         unchunkable: inputs.unchunkable,
+        ambiguous_chunk_starts: inputs.ambiguous_chunk_starts,
         semantics_errors,
     }
 }
@@ -2548,6 +2572,7 @@ pub struct Scan {
     pruned_pair_count: usize,
     skipped_files: Vec<SkippedFile>,
     unchunkable: Vec<Location>,
+    ambiguous_chunk_starts: BTreeMap<PathBuf, BTreeSet<LineNumber>>,
     semantics_errors: Vec<SemanticsError>,
 }
 
@@ -2555,6 +2580,14 @@ impl Scan {
     /// 構造類似度が閾値に届いたペアと、その判定。列挙した順に並ぶ。
     pub fn candidate_pairs(&self) -> &[CandidatePair] {
         &self.candidate_pairs
+    }
+
+    /// `check` が差分で絞る前に、同じ `file:line` に複数の開始位置を見つけたか。
+    /// `scan` は除外を使わないため調べない。
+    pub fn has_ambiguous_start(&self, location: &Location) -> bool {
+        self.ambiguous_chunk_starts
+            .get(location.path())
+            .is_some_and(|starts| starts.contains(&location.line()))
     }
 
     /// Stage 2 を尋ねられなかった理由。尋ねられた / そもそも尋ねなかったときは `None`。

@@ -1,6 +1,21 @@
 #!/bin/sh
 # Git は non-bare リポジトリのルートから pre-commit を起動する。
 
+config_hash_with_lf() {
+    # 生のバイトを 16 進テキストで扱い、0d 0a の 0d だけを落とす。
+    # Git diff は --no-index でも属性による変換がかかるため使わない。
+    LC_ALL=C od -A n -v -t x1 |
+        LC_ALL=C awk '{
+            for (i = 1; i <= NF; i++) {
+                if (previous != "" && !(previous == "0d" && $i == "0a")) {
+                    print previous
+                }
+                previous = $i
+            }
+        } END { if (previous != "") print previous }' |
+        git hash-object --no-filters --stdin
+}
+
 configuration_matches_index() {
     if [ -L dryguard.toml ]; then
         return 1
@@ -10,13 +25,19 @@ configuration_matches_index() {
         [ -z "$index_blob" ]
         return "$?"
     fi
-    if [ ! -f dryguard.toml ]; then
+    if [ ! -f dryguard.toml ] || [ -z "$index_blob" ]; then
         return 1
     fi
-    # git diff は assume-unchanged 等を尊重する。ここでは実ファイルから
-    # Git の改行変換などを適用した blob を作り、index の内容と直接比べる。
-    worktree_blob=$(git hash-object --path=dryguard.toml -- dryguard.toml) || return 1
-    [ "$index_blob" = "$worktree_blob" ]
+    # CLI が読む生ファイルを照合する。Git の文字コード変換やフィルタは使わない。
+    worktree_blob=$(git hash-object --no-filters -- dryguard.toml) || return 1
+    if [ "$index_blob" = "$worktree_blob" ]; then
+        return 0
+    fi
+    # CLI が同じように読む CRLF/LF の差だけは許す。
+    command -v od >/dev/null && command -v awk >/dev/null || return 1
+    worktree_lf=$(config_hash_with_lf < dryguard.toml) || return 1
+    index_lf=$(git cat-file blob "$index_blob" | config_hash_with_lf) || return 1
+    [ "$index_lf" = "$worktree_lf" ]
 }
 
 # --staged でも設定は作業ツリーから読む。コミットに入らない除外設定で

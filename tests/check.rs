@@ -183,20 +183,67 @@ fn test_check_fail_on_exemption_still_blocks_another_pair() {
     }
 }
 
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_check_fail_on_exemption_keeps_a_pair_when_an_unchanged_chunk_shares_its_start() {
+    let discount = include_str!("fixtures/billing/discount.ts").replace(
+        "export function applyDiscount",
+        "export function otherDiscount(invoice: Invoice): number { const discounted = invoice.amount * (1 - RATE); return Math.max(discounted, 0); } export function applyDiscount",
+    );
+    let root = committed_work_tree(
+        "exemption-with-shared-start",
+        &[
+            ("billing/discount.ts", &discount),
+            (
+                "inventory/reorder.ts",
+                include_str!("fixtures/inventory/reorder.ts"),
+            ),
+            ("dryguard.toml", EXEMPT_PAIR_CONFIGURATION),
+        ],
+    );
+    write_file(
+        &root,
+        "billing/discount.ts",
+        &discount.replace(
+            "  return Math.max(discounted, 0);\n",
+            "  return Math.max(discounted, 1);\n",
+        ),
+    );
+    git(&root, &["add", "--", "billing/discount.ts"]);
+
+    let output = fail_on_check_command(&root)
+        .output()
+        .expect("CLI を起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON の判定");
+    let pairs = report["candidate_pairs"]
+        .as_array()
+        .expect("候補ペアの配列");
+
+    assert_eq!(report["walked"]["chunks"], 3);
+    assert_eq!(report["walked"]["changed_chunks"], 1);
+    assert_eq!(pairs.len(), 1, "{report}");
+    assert_eq!(pairs[0]["verdict"], "DO-NOT-EXTRACT");
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("位置が一意でない"), "{stderr}");
+}
+
 #[cfg(unix)]
 fn path_without_language_servers(root: &Path) -> PathBuf {
     let bin = root.join(".git/bin");
     fs::create_dir(&bin).expect("検査用の PATH を作れる");
     let host_path = std::env::var_os("PATH").expect("git がある PATH");
-    let git_binary = std::env::split_paths(&host_path)
-        .map(|path| path.join("git"))
-        .find(|path| path.is_file())
-        .expect("git の実体がある");
-    std::os::unix::fs::symlink(
-        fs::canonicalize(git_binary).expect("git を解決できる"),
-        bin.join("git"),
-    )
-    .expect("git だけを PATH に置ける");
+    for tool in ["git", "od", "awk"] {
+        let binary = std::env::split_paths(&host_path)
+            .map(|path| path.join(tool))
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{tool} の実体がある"));
+        std::os::unix::fs::symlink(
+            fs::canonicalize(binary).expect("実体を解決できる"),
+            bin.join(tool),
+        )
+        .expect("フックが使うコマンドを PATH に置ける");
+    }
     std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dryguard"), bin.join("dryguard"))
         .expect("実際の CLI を PATH に置ける");
     bin
@@ -269,6 +316,62 @@ fn test_pre_commit_sample_does_not_use_unstaged_exemptions_marked_assume_unchang
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("検査は未実施"), "{stderr}");
     assert!(output.stdout.is_empty(), "dryguard を起動しない");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pre_commit_sample_rejects_a_worktree_encoding_change_even_when_git_converts_it() {
+    let root = work_tree_for_fail_on_exemption("hook-with-utf16-config");
+    write_file(
+        &root,
+        ".gitattributes",
+        "dryguard.toml working-tree-encoding=UTF-16LE\n",
+    );
+    let utf16: Vec<u8> = EXEMPT_PAIR_CONFIGURATION
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(root.join("dryguard.toml"), utf16).expect("UTF-16LE の設定を書ける");
+    git(&root, &["add", "--", ".gitattributes", "dryguard.toml"]);
+    let staged = Command::new("git")
+        .current_dir(&root)
+        .args(["show", ":dryguard.toml"])
+        .output()
+        .expect("git を起動できる");
+    assert!(staged.status.success());
+    assert_eq!(staged.stdout, EXEMPT_PAIR_CONFIGURATION.as_bytes());
+
+    let output = pre_commit_sample(&root)
+        .env("PATH", path_without_language_servers(&root))
+        .output()
+        .expect("サンプルを起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("検査は未実施"), "{stderr}");
+    assert!(!stderr.contains("を読めませんでした"), "{stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pre_commit_sample_runs_the_check_when_config_differs_only_by_crlf() {
+    let root = work_tree_for_fail_on_exemption("hook-with-crlf-config");
+    write_file(&root, ".gitattributes", "dryguard.toml text eol=crlf\n");
+    write_file(
+        &root,
+        "dryguard.toml",
+        &EXEMPT_PAIR_CONFIGURATION.replace('\n', "\r\n"),
+    );
+    git(&root, &["add", "--", ".gitattributes", "dryguard.toml"]);
+    let output = pre_commit_sample(&root)
+        .env("PATH", path_without_language_servers(&root))
+        .output()
+        .expect("サンプルを起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("コミットは続行します"), "{stderr}");
+    assert!(!stderr.contains("検査は未実施"), "{stderr}");
 }
 
 #[cfg(unix)]

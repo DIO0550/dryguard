@@ -1,96 +1,82 @@
 //! `check --fail-on` の終了判定だけから外す、理由付きのペア。
 
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::line_number::LineNumber;
 use crate::location::{Location, LocationParseError};
+
+/// 順序を揃えた開始行の組から理由を引く。同じファイルの組でも行で区別する。
+type ReasonsByStartLines = HashMap<[LineNumber; 2], String>;
 
 /// `dryguard.toml` の `[fail_on_exemptions]`。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailOnExemptions {
     root: PathBuf,
-    entries: Vec<Exemption>,
+    names: HashSet<String>,
+    by_files: HashMap<PathBuf, HashMap<PathBuf, ReasonsByStartLines>>,
 }
 
 impl FailOnExemptions {
     pub(super) fn at(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            entries: Vec::new(),
+            ..Self::default()
         }
     }
 
     pub(super) fn insert(&mut self, name: &str, values: &[&str]) -> Result<(), InvalidExemption> {
         let entry = Exemption::from_values(name, values)?;
-        if self.entries.iter().any(|other| other.name == entry.name) {
-            return Err(InvalidExemption::DuplicateName(entry.name));
+        if self.names.contains(name) {
+            return Err(InvalidExemption::DuplicateName(name.to_owned()));
         }
-        if self
-            .entries
-            .iter()
-            .any(|other| other.matches([&entry.locations[0], &entry.locations[1]], &self.root))
-        {
-            return Err(InvalidExemption::DuplicatePair(entry.name));
-        }
-        self.entries.push(entry);
+        let [(left, left_line), (right, right_line)] =
+            ordered_positions(entry.locations.each_ref().map(|at| (at.path(), at.line())));
+        let Entry::Vacant(slot) = self
+            .by_files
+            .entry(left.to_owned())
+            .or_default()
+            .entry(right.to_owned())
+            .or_default()
+            .entry([left_line, right_line])
+        else {
+            return Err(InvalidExemption::DuplicatePair(name.to_owned()));
+        };
+        slot.insert(entry.reason);
+        self.names.insert(name.to_owned());
         Ok(())
     }
 
-    /// 除外の宣言が無いか。無ければ候補ペアを数え直す必要はない。
+    /// 除外の宣言がないか。
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.names.is_empty()
     }
 
-    /// 各候補ペアに、宣言と照合した結果を同じ順で返す。
+    /// 位置を正規化し、順番に関係なく登録された理由を引く。
     ///
-    /// 出力の `file:line` は列を持たない。同じ位置の組が複数あれば、どれを除外
-    /// したかったかを特定できないので、どれにも理由を当てない。
-    pub fn matches_for<'a, 'b>(
-        &'a self,
-        pairs: impl IntoIterator<Item = [&'b Location; 2]>,
-    ) -> Vec<ExemptionMatch<'a>> {
-        let mut counts = vec![0_usize; self.entries.len()];
-        let matched: Vec<_> = pairs
-            .into_iter()
-            .map(|pair| {
-                let index = self
-                    .entries
-                    .iter()
-                    .position(|entry| entry.matches(pair, &self.root));
-                if let Some(index) = index {
-                    counts[index] += 1;
-                }
-                index
-            })
-            .collect();
-
-        matched
-            .into_iter()
-            .map(|index| match index {
-                None => ExemptionMatch::Unlisted,
-                Some(index) if counts[index] == 1 => {
-                    ExemptionMatch::Unique(&self.entries[index].reason)
-                }
-                Some(_) => ExemptionMatch::Ambiguous,
-            })
-            .collect()
+    /// パスを借りたまま引けるので、候補ごとにパスを複製しない。
+    /// 位置の一意性は、候補だけでは分からないため呼び出し元で確かめる。
+    pub fn reason_for(&self, [left, right]: [&Location; 2]) -> Option<&str> {
+        let [(left_path, left_line), (right_path, right_line)] = ordered_positions([
+            (relative_path_of(left.path(), &self.root)?, left.line()),
+            (relative_path_of(right.path(), &self.root)?, right.line()),
+        ]);
+        self.by_files
+            .get(left_path)?
+            .get(right_path)?
+            .get(&[left_line, right_line])
+            .map(String::as_str)
     }
 }
 
-/// ペアの位置と除外宣言の対応。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExemptionMatch<'a> {
-    /// 宣言されていない。
-    Unlisted,
-    /// 宣言されたペアが一意に見つかった。値は除外の理由。
-    Unique(&'a str),
-    /// 同じ宣言に複数の候補ペアが当たるため、除外できない。
-    Ambiguous,
+fn ordered_positions(mut positions: [(&Path, LineNumber); 2]) -> [(&Path, LineNumber); 2] {
+    positions.sort_unstable();
+    positions
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Exemption {
-    name: String,
     locations: [Location; 2],
     reason: String,
 }
@@ -116,16 +102,9 @@ impl Exemption {
             return Err(InvalidExemption::InvalidReason);
         }
         Ok(Self {
-            name: name.to_owned(),
             locations,
             reason: reason.to_owned(),
         })
-    }
-
-    fn matches(&self, [left, right]: [&Location; 2], root: &Path) -> bool {
-        let [a, b] = &self.locations;
-        (same_location(a, left, root) && same_location(b, right, root))
-            || (same_location(a, right, root) && same_location(b, left, root))
     }
 }
 
@@ -146,17 +125,11 @@ fn relative_location_of(text: &str) -> Result<Location, InvalidExemption> {
     Ok(location)
 }
 
-fn same_location(expected: &Location, observed: &Location, root: &Path) -> bool {
-    let path = observed.path();
-    let relative = if path.is_absolute() {
-        let Ok(relative) = path.strip_prefix(root) else {
-            return false;
-        };
-        relative
-    } else {
-        path.strip_prefix(".").unwrap_or(path)
-    };
-    expected.line() == observed.line() && expected.path() == relative
+fn relative_path_of<'path>(path: &'path Path, root: &Path) -> Option<&'path Path> {
+    if path.is_absolute() {
+        return path.strip_prefix(root).ok();
+    }
+    Some(path.strip_prefix(".").unwrap_or(path))
 }
 
 /// 除外宣言として読めなかった理由。

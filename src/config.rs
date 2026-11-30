@@ -43,7 +43,7 @@ use crate::line_number::LineNumber;
 use crate::threshold::{Threshold, ThresholdParseError};
 
 mod fail_on_exemption;
-pub use fail_on_exemption::{ExemptionMatch, FailOnExemptions, InvalidExemption};
+pub use fail_on_exemption::{FailOnExemptions, InvalidExemption};
 
 /// 設定ファイルの名前。
 pub const CONFIG_FILE_NAME: &str = "dryguard.toml";
@@ -549,31 +549,29 @@ separate-domains = ["src/a.ts:4", "src/b.ts:7", "別ドメイン #42"] # 行末�
             LineNumber::from_index(6),
         );
 
+        let exemptions = configuration.fail_on_exemptions();
         assert_eq!(
-            configuration.fail_on_exemptions().matches_for([
-                [&right, &left],
-                [&left, &wrong_line],
-                [&left, &outside]
-            ]),
-            [
-                ExemptionMatch::Unique("別ドメイン #42"),
-                ExemptionMatch::Unlisted,
-                ExemptionMatch::Unlisted
-            ]
+            exemptions.reason_for([&right, &left]),
+            Some("別ドメイン #42")
         );
+        assert_eq!(
+            exemptions.reason_for([&left, &right]),
+            Some("別ドメイン #42")
+        );
+        assert_eq!(exemptions.reason_for([&left, &wrong_line]), None);
+        assert_eq!(exemptions.reason_for([&left, &outside]), None);
     }
 
     #[test]
-    fn test_fail_on_exemption_with_ambiguous_positions_does_not_match_either_candidate() {
-        let configuration = configuration_of_spelling(EXEMPTION);
-        let left = "src/a.ts:4".parse().expect("位置を読める");
-        let right = "src/b.ts:7".parse().expect("位置を読める");
-
+    fn test_fail_on_exemption_with_a_duplicate_name_rejects_even_another_pair() {
+        let text = EXEMPTION.to_owned()
+            + "separate-domains = [\"src/a.ts:5\", \"src/b.ts:8\", \"別の組\"]";
+        let error = configuration_of_text(&text, Path::new(ROOT)).expect_err("重複は読まない");
         assert_eq!(
-            configuration
-                .fail_on_exemptions()
-                .matches_for([[&left, &right], [&right, &left]]),
-            [ExemptionMatch::Ambiguous, ExemptionMatch::Ambiguous]
+            error.reason(),
+            &MalformedReason::FailOnExemption(InvalidExemption::DuplicateName(
+                "separate-domains".into()
+            ))
         );
     }
 
