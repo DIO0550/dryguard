@@ -1,0 +1,39 @@
+#!/bin/sh
+# Git は non-bare リポジトリのルートから pre-commit を起動する。
+
+configuration_matches_index() {
+    if [ -L dryguard.toml ]; then
+        return 1
+    fi
+    index_blob=$(git rev-parse --verify --quiet :dryguard.toml) || index_blob=
+    if [ ! -e dryguard.toml ]; then
+        [ -z "$index_blob" ]
+        return "$?"
+    fi
+    if [ ! -f dryguard.toml ]; then
+        return 1
+    fi
+    # git diff は assume-unchanged 等を尊重する。ここでは実ファイルから
+    # Git の改行変換などを適用した blob を作り、index の内容と直接比べる。
+    worktree_blob=$(git hash-object --path=dryguard.toml -- dryguard.toml) || return 1
+    [ "$index_blob" = "$worktree_blob" ]
+}
+
+# --staged でも設定は作業ツリーから読む。コミットに入らない除外設定で
+# 検査を通さないように、設定が揃っていなければ未検査として扱う。
+if ! configuration_matches_index; then
+    printf '%s\n' 'dryguard: 作業ツリーとステージ済みの dryguard.toml を揃えてください（検査は未実施）。' >&2
+    exit 0
+fi
+
+status=0
+dryguard check --diff --staged --fail-on do-not-extract || status=$?
+case "$status" in
+    2)
+        printf '%s\n' 'dryguard: 検査を完了できませんでした。コミットは続行しますが、CI の検査結果を確認してください。' >&2
+        exit 0
+        ;;
+    *)
+        exit "$status"
+        ;;
+esac

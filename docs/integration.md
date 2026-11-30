@@ -1,0 +1,85 @@
+# pre-commit / CI に dryguard を組み込む
+
+`DO-NOT-EXTRACT` は「そのペアを共通化しない」という判定です。ゲートで検出されても、
+単に警告を消すためにコードを共通化しないでください。まず `--explain` で根拠を確認します。
+
+## dryguard を入れる
+
+[GitHub Releases](https://github.com/DIO0550/dryguard/releases) に対象のリリースがある場合は、
+OS・CPU に合うアーカイブと同じ名前の `.sha256` を取得します。Linux / macOS は
+`dryguard-<target>.tar.gz`、Windows は `dryguard-<target>.zip` です。
+ファイルを同じディレクトリに置き、Linux は `sha256sum -c <ファイル>.sha256`、
+macOS は `shasum -a 256 -c <ファイル>.sha256` で検証します。
+Windows は `Get-FileHash <アーカイブ> -Algorithm SHA256` の値と `.sha256` の先頭の値を比較します。
+解凍して `dryguard`（Windows は `dryguard.exe`）を `PATH` 上に置きます。
+
+配布済みリリースが無い場合や、特定のコミットを使う場合は、Rust とネイティブ C コンパイラを
+用意します。`DRYGUARD_REV` には、このガイドを含む dryguard のコミットの完全な SHA を設定します。
+
+```sh
+cargo install --locked --git https://github.com/DIO0550/dryguard.git --rev "$DRYGUARD_REV"
+dryguard --version
+```
+
+アーカイブには dryguard の実行ファイルとライセンスを同梱します。解析する言語のサーバは別途必要です。
+Rust なら対象リポジトリで `rustup component add rust-analyzer rust-src` を実行し、
+`rust-analyzer --version` で起動を確認します。他の言語のサーバ名は [README](../README.md) を参照してください。
+
+## ローカルの pre-commit
+
+対象リポジトリのルートで [pre-commit サンプル](../examples/git-hooks/pre-commit) を使います。
+`git rev-parse --git-path hooks/pre-commit` で配置先を確認し、既存フックがなければ
+そこへコピーして実行権限を付けます。既存フックがある場合は上書きせず、サンプルの検査を呼び出してください。
+ステージ済みファイルを起点にするため、コマンドは `check --diff --staged` を使います。
+
+`--staged` も `dryguard.toml` は作業ツリーから読むので、サンプルは作業ツリーの設定を
+Git の改行変換などを適用したうえで index の設定と比較します。内容が異なる場合や、
+設定が未追跡、またはシンボリックリンクの場合は検査せずに警告します。
+既存の [Stage 2 が作業ツリーを参照する制約](../README.md#差分だけを検査する) も残ります。
+部分ステージを使うときの最終結果は CI で確認してください。最初のコミットでは比較先の `HEAD` が
+無いため、ローカルでは未完了の警告になります。
+
+## GitHub Actions
+
+[Rust 向けの PR ワークフロー例](../examples/github-actions/dryguard.yml) を
+対象リポジトリの `.github/workflows/` へコピーします。リポジトリの Actions 変数
+`DRYGUARD_REV` に、インストールする dryguard の完全なコミット SHA を設定してください。
+GitHub が作った PR のマージ結果と、そのベースのコミットを比較する例です。
+Rust 以外に使う場合は、`--lang` と言語サーバの準備を対象に合わせて変更します。
+複数言語を `auto` で調べる場合は各言語のサーバを用意します。
+
+| dryguard の終了コード | ローカルフック | CI |
+|---|---|---|
+| `0` 検査完了・ブロック対象なし | 続行 | 成功 |
+| `1` 除外されていない `DO-NOT-EXTRACT` あり | 停止 | 失敗 |
+| `2` 設定・git・LSP などで検査が未完了 | 警告して続行 | 失敗 |
+
+フックは上記の `2` だけを警告に変換します。dryguard 自体が PATH に無いなど、
+他の異常終了はそのまま失敗にします。
+
+## 既知のペアだけを終了判定から外す
+
+人が根拠を確認し、既知のペアなのでコミットを止めないと判断したときは、
+対象リポジトリのルートの `dryguard.toml` に宣言します。
+
+```toml
+[fail_on_exemptions]
+invoice-and-stock = ["src/billing/discount.rs:18", "src/inventory/reorder.rs:32", "請求と在庫は別ドメインとして保つ"]
+```
+
+- 各行は好きな英数字・`_`・`-` の名前と、二つの位置、空でない理由です。位置は
+  `check` の出力に出る関数の開始行を、リポジトリルートからの相対パスで書きます。
+  `./` は除き、区切りは `/` にします。glob やエスケープには対応していません。
+- 左右の順は問いません。他のペアや同じファイルの別の行は除外しません。
+  同じ位置の組に複数の候補が当たる場合は除外せず、行がずれた場合も再確認して設定を更新します。
+- 効くのは `check --diff --fail-on do-not-extract` の失敗判定だけです。`compare` と
+  `scan` には効きません。除外しても text / JSON に判定は残り、適用した理由は stderr に出ます。
+  検査自体が完了しなかった場合は、除外対象でも CLI は `2` を返します。
+
+## メンテナ向けの配布
+
+[リリースワークフロー](../.github/workflows/release.yml) は、配布したいコミットの
+`v` と数字から始まるタグを push するとビルド・検査・公開します。
+現在の対象は Linux x86-64 / ARM64、macOS Intel / Apple Silicon、Windows x86-64 です。
+リリース時は `Cargo.toml` のバージョンと同じタグを使い、push 後にタグを移動しないでください。
+PR でワークフローや梱包コードを変更したときはビルドと梱包だけを行い、公開しません。

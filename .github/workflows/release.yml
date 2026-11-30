@@ -1,0 +1,104 @@
+name: Release dryguard
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  pull_request:
+    paths:
+      - '.github/workflows/release.yml'
+      - 'harness/release/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: dryguard
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            binary: dryguard
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            binary: dryguard
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            binary: dryguard
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            binary: dryguard.exe
+    defaults:
+      run:
+        shell: bash
+    env:
+      RELEASE_TARGET: ${{ matrix.target }}
+      RELEASE_BINARY: ${{ matrix.binary }}
+    outputs:
+      built_commit: ${{ steps.revision.outputs.commit }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Record built commit
+        id: revision
+        run: printf 'commit=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - name: Test packaging
+        run: python -m unittest discover -s harness/release -p '*_test.py'
+      - name: Build
+        run: |
+          rustup toolchain install stable --profile minimal --target "$RELEASE_TARGET" --no-self-update
+          cargo +stable build --locked --release --target "$RELEASE_TARGET"
+      - name: Smoke test
+        run: "./target/$RELEASE_TARGET/release/$RELEASE_BINARY --version"
+      - name: Package
+        run: python harness/release/package.py "target/$RELEASE_TARGET/release/$RELEASE_BINARY" LICENSE "$RELEASE_TARGET" dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dryguard-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dryguard-*
+          merge-multiple: true
+          path: release
+      - name: Verify checksums
+        working-directory: release
+        shell: bash
+        run: |
+          for archive in *.tar.gz *.zip; do
+            test -f "$archive.sha256"
+          done
+          sha256sum --check --strict -- *.sha256
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          BUILT_COMMIT: ${{ needs.build.outputs.built_commit }}
+        run: |
+          tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
+          if [ "$tag_commit" != "$BUILT_COMMIT" ]; then
+            echo 'The tag no longer points to the built commit.' >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" release/* --verify-tag --generate-notes

@@ -57,6 +57,241 @@ const FILES: [(&str, &str); 4] = [
     ("src/payroll/bonus.ts", BONUS),
 ];
 
+const EXEMPT_PAIR_CONFIGURATION: &str = r#"[fail_on_exemptions]
+separate-domains = ["inventory/reorder.ts:5", "billing/discount.ts:5", "請求と在庫の責務を分ける"]
+"#;
+
+fn work_tree_for_fail_on_exemption(name: &str) -> PathBuf {
+    let root = committed_work_tree(
+        name,
+        &[
+            (
+                "billing/discount.ts",
+                include_str!("fixtures/billing/discount.ts"),
+            ),
+            (
+                "inventory/reorder.ts",
+                include_str!("fixtures/inventory/reorder.ts"),
+            ),
+        ],
+    );
+    write_file(
+        &root,
+        "billing/discount.ts",
+        &include_str!("fixtures/billing/discount.ts")
+            .replace("Math.max(discounted, 0)", "Math.max(discounted, 1)"),
+    );
+    git(&root, &["add", "--", "billing/discount.ts"]);
+    root
+}
+
+fn fail_on_check_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dryguard"));
+    command.current_dir(root).args([
+        "check",
+        "--diff",
+        "--staged",
+        "--lang",
+        "ts",
+        "--fail-on",
+        "do-not-extract",
+        "--format",
+        "json",
+    ]);
+    command
+}
+
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_check_fail_on_exemption_changes_only_the_exit_code_and_explains_the_exemption() {
+    let root = work_tree_for_fail_on_exemption("exempting");
+    let before = fail_on_check_command(&root)
+        .output()
+        .expect("CLI を起動できる");
+    assert_eq!(
+        before.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&before.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&before.stdout).expect("JSON の判定");
+    assert_eq!(json["candidate_pairs"][0]["verdict"], "DO-NOT-EXTRACT");
+
+    write_file(&root, "dryguard.toml", EXEMPT_PAIR_CONFIGURATION);
+    git(&root, &["add", "--", "dryguard.toml"]);
+    let after = fail_on_check_command(&root)
+        .output()
+        .expect("CLI を起動できる");
+    let stderr = String::from_utf8_lossy(&after.stderr);
+
+    assert_eq!(after.status.code(), Some(0), "{stderr}");
+    assert_eq!(after.stdout, before.stdout);
+    assert!(stderr.contains("請求と在庫の責務を分ける"), "{stderr}");
+}
+
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_check_fail_on_exemption_does_not_cover_a_pair_at_a_different_line() {
+    let root = work_tree_for_fail_on_exemption("wrong-exemption");
+    write_file(
+        &root,
+        "dryguard.toml",
+        &EXEMPT_PAIR_CONFIGURATION.replace("reorder.ts:5", "reorder.ts:6"),
+    );
+    git(&root, &["add", "--", "dryguard.toml"]);
+    let output = fail_on_check_command(&root)
+        .output()
+        .expect("CLI を起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("--fail-on の除外:"), "{stderr}");
+}
+
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_check_fail_on_exemption_still_blocks_another_pair() {
+    let root = work_tree_for_fail_on_exemption("mixed-exemptions");
+    let shipping = include_str!("fixtures/inventory/reorder.ts")
+        .replace("Stock", "Parcel")
+        .replace("stock", "parcel");
+    write_file(&root, "shipping/fee.ts", &shipping);
+    write_file(&root, "dryguard.toml", EXEMPT_PAIR_CONFIGURATION);
+    git(&root, &["add", "--", "shipping/fee.ts", "dryguard.toml"]);
+    let output = fail_on_check_command(&root)
+        .output()
+        .expect("CLI を起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON の判定");
+    let pairs = json["candidate_pairs"].as_array().expect("候補ペアの配列");
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("請求と在庫の責務を分ける"), "{stderr}");
+    for file in ["inventory/reorder.ts", "shipping/fee.ts"] {
+        assert!(
+            pairs.iter().any(|pair| {
+                pair["verdict"] == "DO-NOT-EXTRACT"
+                    && pair["location_a"]["file"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).ends_with("billing/discount.ts"))
+                    && pair["location_b"]["file"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).ends_with(file))
+            }),
+            "{file} を含む判定: {json}"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn path_without_language_servers(root: &Path) -> PathBuf {
+    let bin = root.join(".git/bin");
+    fs::create_dir(&bin).expect("検査用の PATH を作れる");
+    let host_path = std::env::var_os("PATH").expect("git がある PATH");
+    let git_binary = std::env::split_paths(&host_path)
+        .map(|path| path.join("git"))
+        .find(|path| path.is_file())
+        .expect("git の実体がある");
+    std::os::unix::fs::symlink(
+        fs::canonicalize(git_binary).expect("git を解決できる"),
+        bin.join("git"),
+    )
+    .expect("git だけを PATH に置ける");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_dryguard"), bin.join("dryguard"))
+        .expect("実際の CLI を PATH に置ける");
+    bin
+}
+
+#[cfg(unix)]
+#[test]
+fn test_check_fail_on_exemption_does_not_hide_the_missing_lsp_exit_code() {
+    let root = work_tree_for_fail_on_exemption("exemption-without-lsp");
+    write_file(&root, "dryguard.toml", EXEMPT_PAIR_CONFIGURATION);
+    git(&root, &["add", "--", "dryguard.toml"]);
+    let output = fail_on_check_command(&root)
+        .env("PATH", path_without_language_servers(&root))
+        .output()
+        .expect("CLI を起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--fail-on の除外:"), "{stderr}");
+    assert!(
+        stderr.contains("--fail-on の検査を終えられませんでした"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+fn pre_commit_sample(root: &Path) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/git-hooks/pre-commit"))
+        .current_dir(root);
+    command
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pre_commit_sample_warns_and_passes_when_checking_requires_a_missing_lsp() {
+    let root = work_tree_for_fail_on_exemption("hook-without-lsp");
+    let output = pre_commit_sample(&root)
+        .env("PATH", path_without_language_servers(&root))
+        .output()
+        .expect("サンプルを起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("コミットは続行します"), "{stderr}");
+    assert!(
+        stderr.contains("--fail-on の検査を終えられませんでした"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pre_commit_sample_does_not_use_unstaged_exemptions_marked_assume_unchanged() {
+    let root = work_tree_for_fail_on_exemption("hook-with-unstaged-config");
+    write_file(&root, "dryguard.toml", "");
+    git(&root, &["add", "--", "dryguard.toml"]);
+    git(
+        &root,
+        &["update-index", "--assume-unchanged", "--", "dryguard.toml"],
+    );
+    write_file(&root, "dryguard.toml", EXEMPT_PAIR_CONFIGURATION);
+    let output = pre_commit_sample(&root)
+        .env("PATH", path_without_language_servers(&root))
+        .output()
+        .expect("サンプルを起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("検査は未実施"), "{stderr}");
+    assert!(output.stdout.is_empty(), "dryguard を起動しない");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_pre_commit_sample_blocks_a_non_exempt_pair() {
+    let root = work_tree_for_fail_on_exemption("hook-blocks");
+    let host_path = std::env::var_os("PATH").expect("git と LSP がある PATH");
+    let path = std::env::join_paths(
+        std::iter::once(path_without_language_servers(&root))
+            .chain(std::env::split_paths(&host_path)),
+    )
+    .expect("git・dryguard・LSP を PATH に置ける");
+    let output = pre_commit_sample(&root)
+        .env("PATH", path)
+        .output()
+        .expect("サンプルを起動できる");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("コミットは続行します"), "{stderr}");
+}
+
 /// テスト用の git 作業ツリー。`files` を書いて 1 度コミットした状態で返す。
 ///
 /// 名前にプロセス ID を混ぜるのは、同時に走る別の実行とぶつからないようにするため。

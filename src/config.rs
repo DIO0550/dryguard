@@ -1,7 +1,7 @@
-//! `dryguard.toml` が書いた閾値とドメインの宣言。
+//! `dryguard.toml` が書いた閾値・ドメイン・終了判定からの除外。
 //!
-//! 読むのは **`[thresholds]` テーブルとそこに並ぶ 3 つのキー、`[domains]` テーブルと
-//! そこに並ぶドメインの宣言だけ**。`dryguard.toml` が無ければ既定値で宣言も無く、
+//! 読むのは **`[thresholds]`・`[domains]`・`[fail_on_exemptions]`**。
+//! `dryguard.toml` が無ければ既定値で宣言も無く、
 //! **無いことは正常**（設定を置かずに使える）。
 //! 在るのに読めない・書式が違う・知らない綴りが書いてあるときは `Err` にする。
 //!
@@ -20,7 +20,7 @@
 //!
 //! `toml` は serde と proc macro を引き込む。`harness/deps/README.md` が cooldown を
 //! 置いている理由が「build script と proc macro は `cargo build` の時点で
-//! ローカル実行される」なので、**数値 3 つを読むために実行される面積を増やす**のは
+//! ローカル実行される」なので、**小さな設定を読むために実行される面積を増やす**のは
 //! 釣り合わない。JSON-RPC のフレーミングを自前で持っているのと同じ判断
 //! (`Cargo.toml` の `lsp-types` のコメント)。
 //!
@@ -42,6 +42,9 @@ use crate::domain_declaration::{
 use crate::line_number::LineNumber;
 use crate::threshold::{Threshold, ThresholdParseError};
 
+mod fail_on_exemption;
+pub use fail_on_exemption::{ExemptionMatch, FailOnExemptions, InvalidExemption};
+
 /// 設定ファイルの名前。
 pub const CONFIG_FILE_NAME: &str = "dryguard.toml";
 
@@ -50,6 +53,9 @@ const THRESHOLDS_TABLE_NAME: &str = "thresholds";
 
 /// ドメインの宣言を並べるテーブルの名前。
 const DOMAINS_TABLE_NAME: &str = "domains";
+
+/// `check --fail-on` の終了判定から外すペアを並べるテーブルの名前。
+const FAIL_ON_EXEMPTIONS_TABLE_NAME: &str = "fail_on_exemptions";
 
 /// 構造類似度の閾値のキー。
 const STRUCTURAL_SIMILARITY_KEY: &str = "structural_similarity";
@@ -75,6 +81,7 @@ const QUOTE: char = '"';
 pub struct Configuration {
     thresholds: ConfiguredThresholds,
     domain_declarations: DomainDeclarations,
+    fail_on_exemptions: FailOnExemptions,
 }
 
 impl Configuration {
@@ -86,6 +93,11 @@ impl Configuration {
     /// `[domains]` が宣言したドメイン。テーブルが無ければ宣言は 0 個。
     pub fn domain_declarations(&self) -> &DomainDeclarations {
         &self.domain_declarations
+    }
+
+    /// `check --diff --fail-on` の終了判定から外すペア。
+    pub fn fail_on_exemptions(&self) -> &FailOnExemptions {
+        &self.fail_on_exemptions
     }
 }
 
@@ -110,6 +122,7 @@ pub fn configuration_of(directory: &Path) -> Result<Configuration, ConfigError> 
             return Ok(Configuration {
                 thresholds: ConfiguredThresholds::default(),
                 domain_declarations: DomainDeclarations::default(),
+                fail_on_exemptions: FailOnExemptions::default(),
             });
         }
         Err(error) => return Err(ConfigError::Unreadable { path, error }),
@@ -135,6 +148,7 @@ pub fn configuration_of(directory: &Path) -> Result<Configuration, ConfigError> 
 fn configuration_of_text(text: &str, root: &Path) -> Result<Configuration, MalformedConfig> {
     let mut written = WrittenThresholds::default();
     let mut declarations: Vec<DomainDeclaration> = Vec::new();
+    let mut exemptions = FailOnExemptions::at(root);
     let mut current_table: Option<Table> = None;
 
     for (index, raw_line) in text.lines().enumerate() {
@@ -182,12 +196,21 @@ fn configuration_of_text(text: &str, root: &Path) -> Result<Configuration, Malfo
                 }
                 declarations.push(declaration);
             }
+            Some(Table::FailOnExemptions) => {
+                let values = strings_of_array(value).ok_or_else(|| {
+                    MalformedConfig::new(line, MalformedReason::NotAStringArray(value.to_owned()))
+                })?;
+                exemptions.insert(key, &values).map_err(|cause| {
+                    MalformedConfig::new(line, MalformedReason::FailOnExemption(cause))
+                })?;
+            }
         }
     }
 
     Ok(Configuration {
         thresholds: written.applied_to(ConfiguredThresholds::default()),
         domain_declarations: DomainDeclarations::new(root, declarations),
+        fail_on_exemptions: exemptions,
     })
 }
 
@@ -198,6 +221,8 @@ enum Table {
     Thresholds,
     /// `[domains]`。
     Domains,
+    /// `[fail_on_exemptions]`。
+    FailOnExemptions,
 }
 
 impl Table {
@@ -206,6 +231,7 @@ impl Table {
         match name {
             THRESHOLDS_TABLE_NAME => Some(Self::Thresholds),
             DOMAINS_TABLE_NAME => Some(Self::Domains),
+            FAIL_ON_EXEMPTIONS_TABLE_NAME => Some(Self::FailOnExemptions),
             _ => None,
         }
     }
@@ -424,7 +450,7 @@ impl Error for MalformedConfig {}
 /// 値の範囲は、どれも直す場所が違う。
 #[derive(Debug, PartialEq)]
 pub enum MalformedReason {
-    /// `[thresholds]` / `[domains]` 以外のテーブル。保持しているのは書かれていた名前。
+    /// 対応していないテーブル。保持しているのは書かれていた名前。
     UnknownTable(String),
     /// テーブルの見出しでもキーと値でもない行。保持しているのはその行。
     NotAKeyValue(String),
@@ -438,12 +464,14 @@ pub enum MalformedReason {
     Threshold(ThresholdParseError),
     /// `[domains]` のキーがドメインの名前として読めない。保持しているのはそのキー。
     InvalidDomainName(String),
-    /// `[domains]` の値が 1 行に閉じた文字列の配列でない。保持しているのはその値。
+    /// 値が 1 行に閉じた文字列の配列でない。保持しているのはその値。
     NotAStringArray(String),
     /// `[domains]` の宣言が glob を 1 つも持たない。保持しているのはそのキー。
     EmptyDomain(String),
     /// glob として読めなかった。
     DomainPattern(DomainPatternError),
+    /// `[fail_on_exemptions]` の宣言として読めなかった。
+    FailOnExemption(InvalidExemption),
 }
 
 impl fmt::Display for MalformedReason {
@@ -452,7 +480,7 @@ impl fmt::Display for MalformedReason {
             Self::UnknownTable(name) => write!(
                 formatter,
                 "知らないテーブルです（読めるのは [{THRESHOLDS_TABLE_NAME}] / \
-                 [{DOMAINS_TABLE_NAME}]）: [{name}]"
+                 [{DOMAINS_TABLE_NAME}] / [{FAIL_ON_EXEMPTIONS_TABLE_NAME}]）: [{name}]"
             ),
             Self::NotAKeyValue(content) => {
                 write!(formatter, "キーと値の組として読めません: {content}")
@@ -477,6 +505,7 @@ impl fmt::Display for MalformedReason {
             ),
             Self::EmptyDomain(key) => write!(formatter, "glob を 1 つも持たない宣言です: {key}"),
             Self::DomainPattern(error) => write!(formatter, "{error}"),
+            Self::FailOnExemption(error) => write!(formatter, "{error}"),
         }
     }
 }
@@ -484,6 +513,7 @@ impl fmt::Display for MalformedReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::location::Location;
 
     /// 3 つの既定値はどれも 0.5 なので、**既定値と違い、互いにも違う値**を使う。
     /// 同じ値を使うと、別のキーへ書き込む実装でも通る
@@ -501,6 +531,91 @@ mod tests {
 
     fn configuration_of_spelling(text: &str) -> Configuration {
         configuration_of_text(text, Path::new(ROOT)).expect("テストが渡す綴りは読める")
+    }
+
+    const EXEMPTION: &str = r#"[fail_on_exemptions]
+separate-domains = ["src/a.ts:4", "src/b.ts:7", "別ドメイン #42"] # 行末コメント
+"#;
+
+    #[test]
+    fn test_fail_on_exemption_matches_only_the_exact_pair_in_either_order() {
+        let root = std::env::current_dir().expect("テストの起点を取れる");
+        let configuration = configuration_of_text(EXEMPTION, &root).expect("設定を読める");
+        let left = Location::new(root.join("src/a.ts"), LineNumber::from_index(3));
+        let right = "./src/b.ts:7".parse().expect("位置を読める");
+        let wrong_line = "src/b.ts:8".parse().expect("位置を読める");
+        let outside = Location::new(
+            root.with_file_name("other-project").join("src/b.ts"),
+            LineNumber::from_index(6),
+        );
+
+        assert_eq!(
+            configuration.fail_on_exemptions().matches_for([
+                [&right, &left],
+                [&left, &wrong_line],
+                [&left, &outside]
+            ]),
+            [
+                ExemptionMatch::Unique("別ドメイン #42"),
+                ExemptionMatch::Unlisted,
+                ExemptionMatch::Unlisted
+            ]
+        );
+    }
+
+    #[test]
+    fn test_fail_on_exemption_with_ambiguous_positions_does_not_match_either_candidate() {
+        let configuration = configuration_of_spelling(EXEMPTION);
+        let left = "src/a.ts:4".parse().expect("位置を読める");
+        let right = "src/b.ts:7".parse().expect("位置を読める");
+
+        assert_eq!(
+            configuration
+                .fail_on_exemptions()
+                .matches_for([[&left, &right], [&right, &left]]),
+            [ExemptionMatch::Ambiguous, ExemptionMatch::Ambiguous]
+        );
+    }
+
+    #[test]
+    fn test_fail_on_exemption_with_the_pair_already_listed_in_reverse_names_the_second_line() {
+        let text = EXEMPTION.to_owned() + "another = [\"src/b.ts:7\", \"src/a.ts:4\", \"理由\"]";
+        let error = configuration_of_text(&text, Path::new(ROOT)).expect_err("重複は読まない");
+
+        assert_eq!(error.line(), LineNumber::from_index(2));
+        assert_eq!(
+            error.reason(),
+            &MalformedReason::FailOnExemption(InvalidExemption::DuplicatePair("another".into()))
+        );
+    }
+
+    #[test]
+    fn test_fail_on_exemption_rejects_non_relative_paths_and_empty_reasons() {
+        let cases = [
+            (r#"["../other.ts:4", "src/b.ts:7", "理由"]"#, true),
+            (r#"["C:/other.ts:4", "src/b.ts:7", "理由"]"#, true),
+            (r#"["src/*.ts:4", "src/b.ts:7", "理由"]"#, true),
+            (r#"["src/a.ts:4", "src/b.ts:7", "  "]"#, false),
+        ];
+        for (values, is_path) in cases {
+            let text = format!("[fail_on_exemptions]\ninvalid = {values}");
+            let error = configuration_of_text(&text, Path::new(ROOT)).expect_err("不正な除外");
+            if is_path {
+                assert!(
+                    matches!(
+                        error.reason(),
+                        MalformedReason::FailOnExemption(InvalidExemption::NotRelativePath(_))
+                    ),
+                    "{values}"
+                );
+                continue;
+            }
+            assert_eq!(
+                error.reason(),
+                &MalformedReason::FailOnExemption(InvalidExemption::InvalidReason),
+                "{values}"
+            );
+        }
     }
 
     fn thresholds_of_spelling(text: &str) -> ConfiguredThresholds {
