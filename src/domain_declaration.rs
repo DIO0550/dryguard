@@ -168,7 +168,7 @@ fn segments_match(segments: &[PatternSegment], components: &[&str]) -> bool {
     for (index, segment) in segments.iter().enumerate() {
         let pieces = match segment {
             PatternSegment::AnyDepth => {
-                return segments_match_after_any_depth(&segments[index + 1..], remaining);
+                return segments_match_after_first_any_depth(&segments[index + 1..], remaining);
             }
             PatternSegment::Name(pieces) => pieces,
         };
@@ -183,12 +183,35 @@ fn segments_match(segments: &[PatternSegment], components: &[&str]) -> bool {
     remaining.is_empty()
 }
 
-/// 最初の `**` とその後ろの `segments` を、残った `components` に照合する。
+/// 最初の `**` とその後ろの `segments` を、前置部分を除いた `components` に照合する。
+fn segments_match_after_first_any_depth(segments: &[PatternSegment], components: &[&str]) -> bool {
+    let mut remaining = components;
+    // パス全体に当てるので、後置の名前段はパスの末尾から位置が一意に決まる。
+    for (index, segment) in segments.iter().enumerate().rev() {
+        let pieces = match segment {
+            PatternSegment::AnyDepth => {
+                return segments_match_between_any_depths(&segments[..index], remaining);
+            }
+            PatternSegment::Name(pieces) => pieces,
+        };
+        let Some((component, rest)) = remaining.split_last() else {
+            return false;
+        };
+        if !name_matches(pieces, component) {
+            return false;
+        }
+        remaining = rest;
+    }
+    // `**` が最初の 1 つだけなら、残った段をすべて取れる。状態表は要らない。
+    true
+}
+
+/// 最初と最後の `**` の間の `segments` を、固定部分を除いた `components` に照合する。
 ///
 /// パスの各接頭辞に当たるかだけを持つので、異なる `**` の割り当てで同じ照合状態を
 /// 再探索しない。名前の照合を除けば、パターンの 1 段ごとの状態更新は
 /// パスの段数 + 1 に比例する時間が上限。
-fn segments_match_after_any_depth(segments: &[PatternSegment], components: &[&str]) -> bool {
+fn segments_match_between_any_depths(segments: &[PatternSegment], components: &[&str]) -> bool {
     if segments.is_empty() {
         return true;
     }
@@ -212,13 +235,17 @@ fn segments_match_after_any_depth(segments: &[PatternSegment], components: &[&st
             }
         }
     }
-    reachable[components.len()]
+    // 中間部分がどこまで当たっても、最後の `**` が残りを引き受けられる。
+    reachable.into_iter().any(|matched| matched)
 }
 
 /// `*` で区切った綴りの並びが、段の名前 1 つに当たるか。
 ///
 /// 先頭の綴りは名前の頭に、末尾の綴りは名前の尻に、間の綴りはその間に順に現れればよい。
 fn name_matches(pieces: &[String], name: &str) -> bool {
+    #[cfg(test)]
+    tests::record_name_comparison(pieces, name);
+
     let Some((first, rest)) = pieces.split_first() else {
         return name.is_empty();
     };
@@ -459,6 +486,23 @@ impl Error for AmbiguousDomain {}
 mod tests {
     use super::*;
     use crate::test_support::declarations_of;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    // 同じ名前が別の段にも現れるので、比較する段の組をアドレスで区別する。
+    type NameComparison = (*const String, *const u8);
+
+    thread_local! {
+        static NAME_COMPARISONS: RefCell<Option<Vec<NameComparison>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn record_name_comparison(pieces: &[String], name: &str) {
+        NAME_COMPARISONS.with_borrow_mut(|comparisons| {
+            if let Some(comparisons) = comparisons {
+                comparisons.push((pieces.as_ptr(), name.as_ptr()));
+            }
+        });
+    }
 
     fn name(spelling: &str) -> DomainName {
         DomainName::new(spelling).expect("テストが渡す名前は裸のキー")
@@ -477,6 +521,19 @@ mod tests {
 
     fn billing_by(patterns: &[&str], path: &str) -> Option<String> {
         declared(&declarations(&[("billing", patterns)]), path)
+    }
+
+    fn billing_with_name_comparisons(
+        pattern: &str,
+        path: &str,
+    ) -> (Option<String>, Vec<NameComparison>) {
+        NAME_COMPARISONS.replace(Some(Vec::new()));
+        let domain = billing_by(&[pattern], path);
+        let comparisons = NAME_COMPARISONS
+            .replace(None)
+            .expect("比較回数の記録を始めてから照合する");
+        assert!(!comparisons.is_empty(), "名前の照合を記録できなかった");
+        (domain, comparisons)
     }
 
     #[test]
@@ -523,6 +580,80 @@ mod tests {
                 &["src/**/invoice*.ts"],
                 "/repo/src/services/invoiceService.ts"
             ),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_single_any_depth_checks_each_fixed_name_at_most_once() {
+        let pattern = "src/**/billing/reports/monthly/invoice*.ts";
+        let fixed_names = pattern
+            .split('/')
+            .filter(|&segment| segment != "**")
+            .count();
+        for path in [
+            "src/billing/reports/monthly/invoice.ts",
+            "src/archive/2026/billing/reports/monthly/invoice.ts",
+        ] {
+            let (domain, comparisons) = billing_with_name_comparisons(pattern, path);
+
+            assert_eq!(domain, Some("billing".to_owned()));
+            assert!(
+                comparisons.len() <= fixed_names,
+                "{path}: {} 回",
+                comparisons.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_fixed_prefix_and_suffix_cannot_reuse_a_path_component() {
+        let patterns = &["src/reports/**/reports/summary.ts"];
+
+        assert_eq!(billing_by(patterns, "src/reports/summary.ts"), None);
+        assert_eq!(
+            billing_by(patterns, "src/reports/archive/reports/summary.ts"),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_wrong_suffix_limits_name_comparisons_with_multiple_any_depths() {
+        let pattern = "src/**/billing/**/reports/monthly/invoice*.ts";
+        let anchored_names = ["src", "reports", "monthly", "invoice*.ts"].len();
+        let (domain, comparisons) = billing_with_name_comparisons(
+            pattern,
+            "src/archive/billing/2026/reports/monthly/invoice.md",
+        );
+
+        assert_eq!(domain, None);
+        assert!(
+            comparisons.len() <= anchored_names,
+            "{} 回",
+            comparisons.len()
+        );
+        assert_eq!(
+            billing_by(
+                &[pattern],
+                "src/archive/billing/2026/reports/monthly/invoice.ts"
+            ),
+            Some("billing".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_multiple_any_depths_do_not_recheck_names_on_a_path_that_does_not_match() {
+        let pattern = "src/**/billing/**/reports/**/summary.ts";
+        let (domain, comparisons) = billing_with_name_comparisons(
+            pattern,
+            "src/legacy/reports/billing/2026/billing/archive/summary.ts",
+        );
+        let unique_comparisons: HashSet<_> = comparisons.iter().copied().collect();
+
+        assert_eq!(domain, None);
+        assert_eq!(comparisons.len(), unique_comparisons.len());
+        assert_eq!(
+            billing_by(&[pattern], "src/legacy/billing/2026/reports/may/summary.ts"),
             Some("billing".to_owned())
         );
     }
