@@ -21,16 +21,16 @@ const JSON_RPC_VERSION: &str = "2.0";
 /// `framing` が JSON の壊れ方を報告する**ことになり、層の分け方（`rules/naming.md`
 /// 「`frame` と `payload` を混ぜない」）が崩れる。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Payload(String);
+pub(crate) struct Payload(String);
 
 impl Payload {
     /// 受け取った 1 通分の本文から作る。
-    pub fn new(text: String) -> Self {
+    pub(crate) fn new(text: String) -> Self {
         Self(text)
     }
 
     /// 本文の綴りそのもの。フレームに載せるときに使う。
-    pub fn as_str(&self) -> &str {
+    pub(crate) fn as_str(&self) -> &str {
         &self.0
     }
 }
@@ -78,7 +78,7 @@ impl fmt::Display for RequestId {
 /// この id は突き合わせるためではなく**そのまま返すため**に持つ。
 /// 1 つの型にまとめると、対応付けに使えない値が対応付けの側へ流れ込む。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ServerRequestId {
+pub(crate) enum ServerRequestId {
     /// 数の id。
     Number(i64),
     /// 文字列の id。
@@ -111,7 +111,7 @@ impl ServerRequestId {
 ///
 /// `params` が `None` のときはキーごと省く。`null` を送ると、省略と区別するサーバに
 /// 別物として届く。
-pub fn request_payload_of(id: RequestId, method: &str, params: Option<Value>) -> Payload {
+pub(crate) fn request_payload_of(id: RequestId, method: &str, params: Option<Value>) -> Payload {
     let message = match params {
         Some(params) => json!({
             "jsonrpc": JSON_RPC_VERSION,
@@ -132,7 +132,7 @@ pub fn request_payload_of(id: RequestId, method: &str, params: Option<Value>) ->
 /// 応答を伴わない通知の payload。
 ///
 /// 要求との違いは id を持たないこと。持たせるとサーバは応答を返そうとする。
-pub fn notification_payload_of(method: &str, params: Option<Value>) -> Payload {
+pub(crate) fn notification_payload_of(method: &str, params: Option<Value>) -> Payload {
     let message = match params {
         Some(params) => json!({
             "jsonrpc": JSON_RPC_VERSION,
@@ -153,7 +153,7 @@ pub fn notification_payload_of(method: &str, params: Option<Value>) -> Payload {
 /// **中身を持たない応答が要る相手がいる。** `window/workDoneProgress/create` は
 /// 進捗を作ってよいかを尋ねる要求で、返す値そのものは無い（仕様上 result は null）。
 /// [`method_not_found_payload_of`] で断ると、サーバは進捗を送ってこない。
-pub fn null_result_payload_of(id: &ServerRequestId) -> Payload {
+pub(crate) fn null_result_payload_of(id: &ServerRequestId) -> Payload {
     let message = json!({
         "jsonrpc": JSON_RPC_VERSION,
         "id": id.to_json(),
@@ -167,7 +167,7 @@ pub fn null_result_payload_of(id: &ServerRequestId) -> Payload {
 ///
 /// **支えていないからこそ返す。** 黙って捨てると、応答を待つサーバはそこで止まり、
 /// こちらは次のフレームを待つので、双方が待ち合う。
-pub fn method_not_found_payload_of(id: &ServerRequestId, method: &str) -> Payload {
+pub(crate) fn method_not_found_payload_of(id: &ServerRequestId, method: &str) -> Payload {
     let message = json!({
         "jsonrpc": JSON_RPC_VERSION,
         "id": id.to_json(),
@@ -186,7 +186,7 @@ pub fn method_not_found_payload_of(id: &ServerRequestId, method: &str) -> Payloa
 /// 構造に出す。1 つの型に id と method と result を並べると、どれとも付かない状態が
 /// 作れてしまう (rules/coding.md「不正な状態を型で表現できなくする」)。
 #[derive(Debug, Clone, PartialEq)]
-pub enum ServerMessage {
+pub(crate) enum ServerMessage {
     /// こちらの要求への応答。
     Response {
         /// 対応する要求の id。
@@ -220,7 +220,7 @@ impl ServerMessage {
     /// JSON として読めないとき、id も method も持たないとき、応答の id が数でないとき、
     /// 要求の id が数でも文字列でもないとき、応答が result も error も持たないとき、
     /// error に code / message が揃っていないとき。
-    pub fn from_payload(payload: &Payload) -> Result<Self, MessageError> {
+    pub(crate) fn from_payload(payload: &Payload) -> Result<Self, MessageError> {
         let message: Value =
             serde_json::from_str(payload.as_str()).map_err(MessageError::NotJson)?;
         let method = message.get("method").and_then(Value::as_str);
@@ -248,7 +248,7 @@ impl ServerMessage {
 ///
 /// JSON-RPC の応答は result と error のどちらか一方しか持たない。
 #[derive(Debug, Clone, PartialEq)]
-pub enum ResponseOutcome {
+pub(crate) enum ResponseOutcome {
     /// 成功。result の中身。
     Success(Value),
     /// 失敗。
