@@ -142,10 +142,11 @@ fn test_sourcekit_lsp_references_from_swift_test_target_helpers_are_not_counted(
     session.shutdown().expect("正常終了できる");
 }
 
-/// `tests/fixtures/swift-lsp` の中で、`function` を宣言している行の位置。
-fn signature_fixture(function: &str) -> Location {
+/// `tests/fixtures/swift-lsp` の指定ファイルで、`function` を宣言している行の位置。
+fn signature_fixture(file: &str, function: &str) -> Location {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/swift-lsp/Sources/Shop/Signatures.swift");
+        .join("tests/fixtures/swift-lsp/Sources/Shop")
+        .join(file);
     let Ok(source) = source_of(&path) else {
         panic!("フィクスチャを読める: {}", path.display());
     };
@@ -165,10 +166,14 @@ fn signature_fixture(function: &str) -> Location {
 ///
 /// **構造類似度の閾値を 0 にして必ず尋ねる**（`tests/rust_lsp.rs` と同じ理由）。
 fn type_signature_match_of(function_a: &str, function_b: &str) -> TypeSignatureMatch {
-    let Ok(pair) = chunk_pair_of(
-        &signature_fixture(function_a),
-        &signature_fixture(function_b),
-    ) else {
+    measured_type_signature_match_of(
+        &signature_fixture("Signatures.swift", function_a),
+        &signature_fixture("Signatures.swift", function_b),
+    )
+}
+
+fn measured_type_signature_match_of(a: &Location, b: &Location) -> TypeSignatureMatch {
+    let Ok(pair) = chunk_pair_of(a, b) else {
         panic!("どちらも関数の中を指している");
     };
     let Some(every_pair) = Threshold::new(0.0) else {
@@ -456,5 +461,39 @@ fn test_sourcekit_lsp_any_class_is_unmeasurable_when_any_object_cannot_be_opened
         TypeSignatureMatch::UnopenedTypeName {
             reason: UnopenedReason::UnopenableAlias
         }
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_binary_type_signatures_are_unifiable_across_documents() {
+    let first = signature_fixture("Signatures.swift", "firstProcess");
+    let second = signature_fixture("BinaryTypes.swift", "secondProcess");
+    assert_eq!(
+        measured_type_signature_match_of(&first, &second),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_alias_to_a_binary_type_matches_a_direct_use_in_another_document() {
+    // Date と Process は別インタフェースを指す。Process も右辺と直接参照で同じ識別子になる。
+    let direct = signature_fixture("Signatures.swift", "firstProcess");
+    let alias = signature_fixture("BinaryTypes.swift", "aliasedProcess");
+    assert_eq!(
+        measured_type_signature_match_of(&direct, &alias),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_different_binary_types_are_not_unifiable_across_documents() {
+    let process = signature_fixture("Signatures.swift", "firstProcess");
+    let pipe = signature_fixture("BinaryTypes.swift", "processPipe");
+    assert_eq!(
+        measured_type_signature_match_of(&process, &pipe),
+        TypeSignatureMatch::NotUnifiable
     );
 }
