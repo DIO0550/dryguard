@@ -241,7 +241,7 @@ impl Chunk {
     ///
     /// **Why not（`type_references` の先頭に置いて区別する）**: 並びに意味を持たせると、
     /// 集める順を変えたときに黙ってレシーバを取り違える。
-    pub fn swift_enclosing_type(&self) -> Option<&SwiftEnclosingType> {
+    pub(crate) fn swift_enclosing_type(&self) -> Option<&SwiftEnclosingType> {
         self.swift_enclosing_type.as_ref()
     }
 
@@ -251,7 +251,7 @@ impl Chunk {
     /// **hover の綴りに出ないことを運ぶ。** jdtls は `static` を綴らないので、
     /// インスタンスメソッドのレシーバを綴りだけでは決められない（`syntax::java_callable`）。
     /// 型名の位置は [`Chunk::type_references`] に入れてある。
-    pub fn java_enclosing_type(&self) -> Option<&JavaEnclosingType> {
+    pub(crate) fn java_enclosing_type(&self) -> Option<&JavaEnclosingType> {
         self.java_enclosing_type.as_ref()
     }
 

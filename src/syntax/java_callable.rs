@@ -171,7 +171,7 @@ enum JavaTypeArgument {
 /// クラスの型変数がメソッドの綴りに出れば、その型名がクラスの宣言の場所で区別される。
 /// **型の宣言の型変数（`class Box<T>` の `<T>`）は持たない**（Swift の `enclosing type` と同じ）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JavaEnclosingType {
+pub(crate) struct JavaEnclosingType {
     name: String,
     static_member: bool,
 }

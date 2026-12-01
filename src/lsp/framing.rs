@@ -43,7 +43,7 @@ const MAX_HEADER_BYTES: usize = 1024;
 ///
 /// 長さは**文字数ではなくバイト数**。ヘッダが数えているのは受け手が読み取るバイト数で、
 /// 非 ASCII を含む payload では文字数と食い違う。
-pub fn framed_bytes_of(payload: &Payload) -> Vec<u8> {
+pub(crate) fn framed_bytes_of(payload: &Payload) -> Vec<u8> {
     let text = payload.as_str();
     let mut framed = format!("Content-Length: {}\r\n\r\n", text.len()).into_bytes();
     framed.extend_from_slice(text.as_bytes());
@@ -70,7 +70,7 @@ pub fn framed_bytes_of(payload: &Payload) -> Vec<u8> {
 /// フレームの切れ目で入力が尽きた（サーバが終了した）とき、フレームの途中で尽きたとき、
 /// `Content-Length` が無い / 数として読めない / 上限を超えるとき、payload が UTF-8 でないとき、
 /// 読み取り自体が失敗したとき、フレームの途中で続きを受け取った時に `deadline` を過ぎていたとき。
-pub fn payload_of<R: BufRead>(
+pub(crate) fn payload_of<R: BufRead>(
     reader: &mut R,
     deadline: Option<Instant>,
 ) -> Result<Payload, FramingError> {

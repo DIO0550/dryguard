@@ -94,7 +94,7 @@ enum SettledDeclarationSites {
 /// 1 本のストリームを要求と応答が行き来するので、id の発番と対応付けをここが持つ。
 /// 開いているドキュメントも、**接続が続く限りサーバと共有している状態**なのでここが持つ。
 #[derive(Debug)]
-pub struct Connection<R: BufRead, W: Write> {
+pub(crate) struct Connection<R: BufRead, W: Write> {
     reader: R,
     writer: W,
     next_id: RequestId,
@@ -133,7 +133,7 @@ pub struct Connection<R: BufRead, W: Write> {
 
 impl<R: BufRead, W: Write> Connection<R, W> {
     /// 読み口と書き口から往復を組み立てる。
-    pub fn new(reader: R, writer: W) -> Self {
+    pub(crate) fn new(reader: R, writer: W) -> Self {
         Self {
             reader,
             writer,
@@ -196,7 +196,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// 送受信が失敗したとき、応答が `initialize` の結果として読めないとき、
     /// サーバが error を返したとき。
-    pub fn handshake(
+    pub(crate) fn handshake(
         &mut self,
         root: &WorkspaceRoot,
     ) -> Result<ServerCapabilities, ConnectionError> {
@@ -262,7 +262,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// （`MethodNotFound` を返す）サーバは失敗にしない** — 待てないだけで、問い合わせは送れる。
     /// 待てなかった結果の空の references は [`ReferencesOutcome::NoAnswer`] になる
     /// （呼び出し元が本当に無いときと区別しない。空配列を受けたときの既存の扱い）。
-    pub fn synchronize_index(&mut self) -> Result<(), ConnectionError> {
+    pub(crate) fn synchronize_index(&mut self) -> Result<(), ConnectionError> {
         match self.request(SYNCHRONIZE_METHOD, Some(json!({ "index": true }))) {
             Ok(_) => Ok(()),
             Err(ConnectionError::ServerFailure { failure, .. })
@@ -282,7 +282,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// # Errors
     ///
     /// 送受信が失敗したとき、サーバが error を返したとき。
-    pub fn shutdown(&mut self) -> Result<(), ConnectionError> {
+    pub(crate) fn shutdown(&mut self) -> Result<(), ConnectionError> {
         // 応答の result は見ない。仕様上 null で、中身を持たないため。
         //
         // Why not（null であることを検証する）: 非 null を返すサーバを落とすと、
@@ -301,7 +301,10 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// # Errors
     ///
     /// パラメータを JSON にできないとき、送信が失敗したとき。
-    pub fn open_document(&mut self, document: &SourceDocument) -> Result<(), ConnectionError> {
+    pub(crate) fn open_document(
+        &mut self,
+        document: &SourceDocument,
+    ) -> Result<(), ConnectionError> {
         if self.open_documents.contains(document.uri()) {
             return Ok(());
         }
@@ -325,7 +328,10 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     /// # Errors
     ///
     /// パラメータを JSON にできないとき、送信が失敗したとき。
-    pub fn close_document(&mut self, document: &SourceDocument) -> Result<(), ConnectionError> {
+    pub(crate) fn close_document(
+        &mut self,
+        document: &SourceDocument,
+    ) -> Result<(), ConnectionError> {
         if !self.open_documents.contains(document.uri()) {
             return Ok(());
         }
@@ -353,7 +359,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、パラメータを JSON にできないとき、
     /// 送受信が失敗したとき、応答を hover の結果として読めないとき。
-    pub fn hover(
+    pub(crate) fn hover(
         &mut self,
         document: &SourceDocument,
         position: SourcePosition,
@@ -385,7 +391,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// パラメータを JSON にできないとき、送受信が失敗したとき、
     /// 応答を hover の結果として読めないとき。
-    pub fn hover_at_declaration(
+    pub(crate) fn hover_at_declaration(
         &mut self,
         site: &DeclarationSite,
     ) -> Result<HoverOutcome, ConnectionError> {
@@ -462,7 +468,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、パラメータを JSON にできないとき、
     /// 送受信が失敗したとき、応答を typeDefinition の結果として読めないとき。
-    pub fn type_definition(
+    pub(crate) fn type_definition(
         &mut self,
         document: &SourceDocument,
         position: SourcePosition,
@@ -499,7 +505,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、パラメータを JSON にできないとき、
     /// 送受信が失敗したとき、応答を definition の結果として読めないとき。
-    pub fn definition(
+    pub(crate) fn definition(
         &mut self,
         document: &SourceDocument,
         position: SourcePosition,
@@ -717,7 +723,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、パラメータを JSON にできないとき、
     /// 送受信が失敗したとき、応答を references の結果として読めないとき。
-    pub fn references(
+    pub(crate) fn references(
         &mut self,
         document: &SourceDocument,
         position: SourcePosition,
@@ -770,7 +776,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、パラメータを JSON にできないとき、
     /// 送受信が失敗したとき、応答を callHierarchy の結果として読めないとき。
-    pub fn callees(
+    pub(crate) fn callees(
         &mut self,
         document: &SourceDocument,
         position: SourcePosition,
@@ -811,7 +817,7 @@ impl<R: BufRead, W: Write> Connection<R, W> {
     ///
     /// そのドキュメントを開かせていないとき、送受信が失敗したとき、
     /// 応答からプロジェクトの綴りを読めないとき。
-    pub fn project_membership(
+    pub(crate) fn project_membership(
         &mut self,
         document: &SourceDocument,
     ) -> Result<ProjectMembershipOutcome, ConnectionError> {

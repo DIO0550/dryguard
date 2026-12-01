@@ -415,7 +415,7 @@ pub fn rust_type_signature_outcome_of(
 ///
 /// そのドキュメントを開かせていないとき、往復が失敗したとき。
 /// **答えが無い / 読めないは `Err` にしない**（[`type_signature_outcome_of`] と同じ）。
-pub fn swift_type_signature_outcome_of(
+pub(crate) fn swift_type_signature_outcome_of(
     session: &mut Session,
     cache: &mut SwiftDeclarationCache,
     document: &SourceDocument,
@@ -445,7 +445,7 @@ pub fn swift_type_signature_outcome_of(
 /// `swift_declared_resolution_of`）。開いた `typealias` は右辺に置き換える。省略形の名前が
 /// 標準ライブラリを指すかも辿った宣言の場所で決める。辿れなかった名前は利用者の型として
 /// 型名に残り、下の順で測れない側へ倒れる。
-pub fn swift_normalized_outcome_of(
+pub(crate) fn swift_normalized_outcome_of(
     signature_text: &SignatureText,
     traced: &TracedTypeNames,
     enclosing_type: Option<&SwiftEnclosingType>,
@@ -517,7 +517,7 @@ pub fn swift_normalized_outcome_of(
 ///
 /// そのドキュメントを開かせていないとき、往復が失敗したとき。
 /// **答えが無い / 読めないは `Err` にしない**（[`type_signature_outcome_of`] と同じ）。
-pub fn java_type_signature_outcome_of(
+pub(crate) fn java_type_signature_outcome_of(
     session: &mut Session,
     document: &SourceDocument,
     position: SourcePosition,
@@ -548,7 +548,7 @@ pub fn java_type_signature_outcome_of(
 ///
 /// 囲む型を名前で言えないメンバー（`enclosing_type` が `None`）は
 /// [`TypeSignatureOutcome::NoSignatureReader`]。
-pub fn java_normalized_outcome_of(
+pub(crate) fn java_normalized_outcome_of(
     signature_text: &SignatureText,
     traced: &TracedTypeNames,
     enclosing_type: Option<&JavaEnclosingType>,

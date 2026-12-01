@@ -33,3 +33,9 @@ tree-sitter-swift = "0.7"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+# 公開 API の広げすぎ（外から届かない `pub`）と狭めすぎ（外から届くのに名前で呼べない型）を
+# ツールで落とす（rules/architecture.md「モジュールの公開 API」）。
+[lints.rust]
+unreachable_pub = "deny"
+unnameable_types = "deny"

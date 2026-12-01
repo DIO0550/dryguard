@@ -629,6 +629,14 @@ Swift ソースの import 以外の構文エラーは import の判定に影響�
 - `pub` は最小限にする。**モジュール外から触る必要があるものだけ** `pub` にする
 - モジュールの内部構造へ外から直接触らない（`pub(crate)` で段階を作る）
 
+**広げすぎと狭めすぎのうち、ツールが見られる分はツールが落とす。** `Cargo.toml` の
+`[lints.rust]` が `unreachable_pub`（クレートの外から届かない `pub`）と `unnameable_types`
+（外から届くのに名前で呼べない型。公開した値が抱える型を再輸出し忘れた形）を `deny` にする。
+
+**ツールが見ない分は残る。** `lib.rs` の `pub mod` / `pub use` で外へ出した項目は
+「届く」ので、**クレートの外（`tests/` / `main.rs`）が使っていなくても** `unreachable_pub` は
+落とさない。`pub mod` / `pub use` を足すときは、外の使い手を grep してから足す。
+
 ## lib と bin を分ける
 
 `src/lib.rs` が本体で、`src/main.rs` は引数を受けて呼ぶだけ。

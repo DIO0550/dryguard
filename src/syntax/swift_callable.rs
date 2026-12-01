@@ -614,7 +614,7 @@ enum Throwing {
 ///
 /// **型の宣言の型変数（`struct Box<T>` の `<T>`）は持たない。** レシーバは名前（`Box`）で比べる。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SwiftEnclosingType {
+pub(crate) struct SwiftEnclosingType {
     header: String,
 }
 
