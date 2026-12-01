@@ -1,0 +1,41 @@
+name: dryguard check (Rust)
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  dryguard:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # PR のマージ結果と、第一親であるベースの両方が必要。
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install dryguard
+        env:
+          DRYGUARD_REV: ${{ vars.DRYGUARD_REV }}
+        run: |
+          if ! [[ "$DRYGUARD_REV" =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'Set DRYGUARD_REV to a full dryguard commit SHA.' >&2
+            exit 2
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable install --locked --git https://github.com/DIO0550/dryguard.git \
+            --rev "$DRYGUARD_REV" --root "$RUNNER_TEMP/dryguard"
+
+      - name: Install Rust language server
+        run: |
+          rustup component add rust-analyzer rust-src
+          rust-analyzer --version
+
+      - name: Check changed Rust code
+        env:
+          DRYGUARD_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          "$RUNNER_TEMP/dryguard/bin/dryguard" check --diff "$DRYGUARD_BASE" \
+            --lang rust --fail-on do-not-extract

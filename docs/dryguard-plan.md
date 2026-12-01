@@ -148,7 +148,8 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 ### Phase 5: エージェント連携
 
 - `check --diff` (git diff範囲のみ)
-- JSONスキーマ整備（`docs/json-output.schema.json`・読み方と版の扱いは `docs/json-output.md`。Issue #44）、pre-commit フック化
+- JSONスキーマ整備（`docs/json-output.schema.json`・読み方と版の扱いは `docs/json-output.md`。Issue #44）
+- pre-commit フック・CI の導入例、バイナリ配布、理由付きのペア単位除外は [導入ガイド](integration.md)（Issue #45）
 
 ### Phase 6: 他言語対応
 
@@ -261,7 +262,7 @@ dryguard check --diff --staged   # ステージ済みの変更だけ (pre-commit
   --lang ts|rust|swift|java|auto
   --format text|json
   --threshold <0-1>
-  --fail-on do-not-extract        # 非推奨ペアがあればexit 1 (LSP に尋ね切れなければexit 2)
+  --fail-on do-not-extract        # 除外されていない非推奨ペアがあれば exit 1 (検査が未完了なら exit 2)
   --explain                      # 判定根拠のシグナル値を全表示
   --include-tests                # scan / check のみ。Rust / TypeScript / Java / Swift のテスト関数も比較する (既定は外す)
 ```

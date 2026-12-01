@@ -22,12 +22,12 @@ use dryguard::classification::{ConfiguredThresholds, classification_of};
 use dryguard::cli::{Cli, Command, CommonOptions, FailOn, LanguageOption, OutputFormat};
 use dryguard::codebase::SourceLanguage;
 use dryguard::codebase::diff::{DiffSides, DiffTarget};
-use dryguard::config::configuration_of;
+use dryguard::config::{FailOnExemptions, configuration_of};
 use dryguard::domain_declaration::DomainDeclarations;
 use dryguard::location::Location;
 use dryguard::lsp::ServerCommand;
 use dryguard::pipeline::{
-    LanguageServers, Scan, check_with_language_servers, chunk_pair_of,
+    CandidatePair, LanguageServers, Scan, check_with_language_servers, chunk_pair_of,
     measured_pair_with_distance_paths, scan_with_language_servers,
 };
 use dryguard::report::{Explanation, json_of, scan_json_of, scan_text_of, text_of};
@@ -48,6 +48,7 @@ fn main() -> ExitCode {
     let settings = Settings {
         thresholds: configured_thresholds_of(configuration.thresholds(), &cli.options),
         declarations: configuration.domain_declarations(),
+        fail_on_exemptions: configuration.fail_on_exemptions(),
     };
 
     match &cli.command {
@@ -101,7 +102,7 @@ const CHECK_ROOT: &str = ".";
 
 /// 判定を出し終えたうえで、`--fail-on` に指定した判定が 1 件以上出た。
 ///
-/// 計画書と README が書いてきた「非推奨ペアがあれば exit 1」をそのまま使う。
+/// `check` では、設定で有効に除外したペアは失敗条件に数えない。
 const FAILED_ON_VERDICT: u8 = 1;
 
 /// 判定を出せなかった（設定を読めない・チャンクを切り出せない・走査を始められないなど）か、
@@ -114,12 +115,13 @@ const FAILED_ON_VERDICT: u8 = 1;
 /// 「検査できなかった」を区別できない。2 にするのは、clap が引数の誤りを 2 で落とすのと揃えるため。
 const NOT_CLASSIFIED: u8 = 2;
 
-/// 判定に当てる閾値と、ドメインの宣言。
+/// 判定に当てる閾値とドメインの宣言、`check` の終了判定から外すペア。
 ///
 /// [`report_compare`] / [`report_scan`] / [`report_check`] の引数をまとめるためだけの型。
 struct Settings<'a> {
     thresholds: ConfiguredThresholds,
     declarations: &'a DomainDeclarations,
+    fail_on_exemptions: &'a FailOnExemptions,
 }
 
 /// 設定ファイルを探すディレクトリ。
@@ -255,7 +257,7 @@ fn report_scan(
             return ExitCode::from(NOT_CLASSIFIED);
         }
     };
-    report_walked(&scan, options)
+    report_walked(&scan, options, None)
 }
 
 /// `check --diff` の対象を、`sides` の差分が変えたチャンクに絞って、
@@ -286,7 +288,7 @@ fn report_check(
             return ExitCode::from(NOT_CLASSIFIED);
         }
     };
-    report_walked(&scan, options)
+    report_walked(&scan, options, Some(settings.fail_on_exemptions))
 }
 
 /// 言語ごとに起こす LSP サーバ。**言語を足すときはここに 1 行足す。**
@@ -313,7 +315,11 @@ fn source_language_of(lang: LanguageOption) -> SourceLanguage {
 }
 
 /// 走査した結果を出し、終了コードを決める。`scan` と `check` で共通。
-fn report_walked(scan: &Scan, options: &CommonOptions) -> ExitCode {
+fn report_walked(
+    scan: &Scan,
+    options: &CommonOptions,
+    exemptions: Option<&FailOnExemptions>,
+) -> ExitCode {
     for error in scan.semantics_errors() {
         // **どのシグナルが取れなかったかはここで言わない。** 候補ペアごとに
         // 効いたシグナルが違うので、数え上げると判定の根拠と食い違う。
@@ -328,15 +334,38 @@ fn report_walked(scan: &Scan, options: &CommonOptions) -> ExitCode {
     };
     println!("{report}");
 
+    let exemptions = exemptions.filter(|listed| !listed.is_empty());
     let verdicts = scan
         .candidate_pairs()
         .iter()
-        .map(|pair| pair.classification().verdict());
+        .filter_map(|pair| verdict_that_counts(pair, scan, exemptions));
     exit_code_of(
         options.fail_on,
         verdicts,
         semantics_coverage_of(!scan.semantics_errors().is_empty()),
     )
+}
+
+/// 除外は `check` の失敗条件だけを変える。分類そのものと LSP の成否は変えない。
+fn verdict_that_counts(
+    pair: &CandidatePair,
+    scan: &Scan,
+    exemptions: Option<&FailOnExemptions>,
+) -> Option<Verdict> {
+    let verdict = pair.classification().verdict();
+    if verdict != Verdict::DoNotExtract {
+        return Some(verdict);
+    }
+    let (left, right) = (pair.location_a(), pair.location_b());
+    let Some(reason) = exemptions.and_then(|listed| listed.reason_for([left, right])) else {
+        return Some(verdict);
+    };
+    if scan.has_ambiguous_start(left) || scan.has_ambiguous_start(right) {
+        eprintln!("--fail-on の除外を適用できません（位置が一意でない）: {left} <-> {right}");
+        return Some(verdict);
+    }
+    eprintln!("--fail-on の除外: {left} <-> {right}: {reason}");
+    None
 }
 
 /// 候補ペアの Stage 2 を LSP に尋ね切れたか。
@@ -387,8 +416,7 @@ fn exit_code_of(
         .into_iter()
         .filter(|verdict| fail_on.is_met_by(*verdict))
         .count();
-    // 2 で終わるときも件数は出す。理由の行だけにすると、尋ね切れた分で既に見つかった
-    // 非推奨ペアの数が CI のログから消える
+    // 2 で終わるときも、失敗条件に数えた非推奨ペアの件数は CI のログに残す。
     if met_count > 0 {
         eprintln!("--fail-on に指定した判定が {met_count} 件出ました");
     }
