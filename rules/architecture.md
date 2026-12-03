@@ -334,8 +334,15 @@ implementation の候補のうち対象型の綴りが等しい impl（`RustImpl
 **Swift の型名は definition で辿り、`typealias` は右辺へ開く（ジェネリックな宣言は使用側の型引数を当てはめる）。** sourcekit-lsp の
 typeDefinition は型名の位置に `null` を返すので、Rust と同じく definition を尋ねる（`semantics::resolved_type` の
 `swift_traced_type_names_of`）。辿った型名は綴りではなく `declared type identity` で比べる
-（`swift_declared_resolution_of`。標準ライブラリの生成インタフェースは、sourcekit-lsp 6.4.2 が尋ねたドキュメントごとに
-別のディレクトリへ置くので、ファイル名と位置で持つ）。辿った先がエイリアスかは**使用位置への hover**
+（`SwiftDeclarationCache::declared_resolution_of`）。標準ライブラリのインタフェースは従来どおりファイル名と位置で持つ。
+**標準ライブラリ以外は、同じファイル名・同じ内容の生成インタフェースに限って**、パスの一時ディレクトリを外して
+UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ `PackagePlugin` や `Foundation` でも尋ねた
+ドキュメントごとに別の生成先へ置く。比較対象は実測した `sourcekit-lsp/GeneratedInterfaces/<10 進数>/<Module>.swiftinterface`
+の形で、ファイルを読めない場合・形式が違う場合・宣言の代わりに返るファイル先頭では元のパスを使う。
+行が存在しない場合や UTF-16 列が行の文字の開始位置を指さない場合も、元のパスを使う。
+ファイル名・本文の照合結果はパスごとにセッション内で覚え、直接参照とエイリアスの右辺で共有する。
+同名のファイルは借用した本文で照合し、未登録の本文にだけ共有領域と行の索引を作る。
+辿った先がエイリアスかは**使用位置への hover**
 （`typealias Amount = Int` / `public typealias Cost = Double`。修飾子の後ろの語で見る）で見分け、
 `syntax::swift_callable::SwiftAliasSource` が宣言側のソースの右辺を読み、右辺の型名を**宣言側の位置から**
 辿って再帰的に開く。開くのは**祖先が型引数を持たない

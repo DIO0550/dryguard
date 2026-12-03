@@ -137,3 +137,7 @@ func legacyNestedMetatype(value: MetatypeProtocol.Type.Type) -> Int {
 func explicitNestedMetatype(value: (any MetatypeProtocol.Type).Type) -> Int {
     0
 }
+
+func firstProcess(on date: Date, value: Process) {
+    _ = value.isRunning
+}

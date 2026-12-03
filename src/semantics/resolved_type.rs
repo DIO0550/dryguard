@@ -20,6 +20,9 @@
 //! (`rules/tdd.md`「`lsp` は『応答を受け取ってから先』を切り出す」)。
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::codebase::source_of;
 use crate::lsp::{
@@ -81,7 +84,7 @@ impl TypeDeclaration {
     }
 }
 
-/// 型名から、解決後の綴りへの対応。
+/// 型名から、解決後の綴り・宣言の識別子への対応。
 ///
 /// **TypeScript に入るのは型エイリアスだけ。** `interface` / `class` / `enum` は hover が
 /// `interface User` としか返さず、置き換える先の綴りが無い。それらは綴りのまま
@@ -91,8 +94,8 @@ impl TypeDeclaration {
 pub struct ResolvedTypes {
     by_name: HashMap<String, String>,
     rust_types: HashMap<String, RustTypeResolution>,
-    /// Swift の `typealias` を開いた右辺。型名は宣言の場所へ置き換えてある。
-    swift_types: HashMap<String, SwiftOpenedType>,
+    /// Swift の具体的な型の宣言の識別子か、`typealias` を開いた右辺。
+    swift_types: HashMap<String, SwiftTypeResolution>,
 }
 
 impl ResolvedTypes {
@@ -105,16 +108,18 @@ impl ResolvedTypes {
         }
     }
 
-    /// Swift の `typealias` を開いた右辺の組から作る。
-    pub(crate) fn of_swift(opened: impl IntoIterator<Item = (String, SwiftOpenedType)>) -> Self {
+    /// Swift の型名とその解決結果の組から作る。
+    pub(crate) fn of_swift(
+        resolutions: impl IntoIterator<Item = (String, SwiftTypeResolution)>,
+    ) -> Self {
         Self {
-            swift_types: opened.into_iter().collect(),
+            swift_types: resolutions.into_iter().collect(),
             ..Self::default()
         }
     }
 
-    /// Swift の `typealias` を開いた右辺。開いていなければ `None`。
-    pub(crate) fn swift_type_of(&self, name: &str) -> Option<&SwiftOpenedType> {
+    /// Swift の型名を辿って解決した答え。
+    pub(crate) fn swift_type_of(&self, name: &str) -> Option<&SwiftTypeResolution> {
         self.swift_types.get(name)
     }
 
@@ -271,9 +276,9 @@ impl UnopenedTypeName {
 
 /// シグネチャに書かれた型名を、宣言まで辿った結果。
 ///
-/// 型名 1 つは、宣言の場所が取れた（[`TracedTypeNames::declared`]）・開いた綴りが取れた
-/// （[`TracedTypeNames::resolved`]）・開けなかった（[`TracedTypeNames::unopened_reason_of`]）の
-/// どれかに入る。
+/// 型名について分かったことを、元の宣言の場所（[`TracedTypeNames::declared`]）・比較用に
+/// 解決した答え（[`TracedTypeNames::resolved`]）・開けなかった理由
+/// （[`TracedTypeNames::unopened_reason_of`]）として持つ。
 ///
 /// **3 つを 1 つの値で持つ。** 開けた型名は差し込みで綴りから消え、開けなかった型名は
 /// 綴りに残る。**比較に残る綴りに現れたのがどちらだったか**を同じ 1 つの入力から引けないと、
@@ -302,7 +307,7 @@ impl TracedTypeNames {
         self
     }
 
-    /// 開けた型名の綴りを持たせる。**足すのではなく置き換える**（開くのは 1 度だけ）。
+    /// 比較用に解決した答えを持たせる。**足すのではなく置き換える**（解決は 1 度だけ）。
     pub fn with_resolved(self, resolved: ResolvedTypes) -> Self {
         Self { resolved, ..self }
     }
@@ -312,7 +317,7 @@ impl TracedTypeNames {
         &self.declared
     }
 
-    /// 開けた型名の、解決後の綴り。
+    /// 開けた型名の綴りや、比較用に解決した型名の答え。
     pub fn resolved(&self) -> &ResolvedTypes {
         &self.resolved
     }
@@ -404,7 +409,7 @@ pub(crate) fn rust_traced_type_names_of(
 /// （`typealias Amount = Int`。修飾子が付けば `public typealias Cost = Double`。6.4.2 で実測）。
 const SWIFT_ALIAS_KEYWORD: &str = "typealias";
 
-/// sourcekit-lsp が標準ライブラリの宣言を置くインタフェースの拡張子。
+/// Swift のインタフェースの拡張子。
 const SWIFT_INTERFACE_EXTENSION: &str = "swiftinterface";
 
 /// sourcekit-lsp が生成インタフェースを置くディレクトリの名前
@@ -414,8 +419,8 @@ const SWIFT_GENERATED_INTERFACES_DIRECTORY: &str = "GeneratedInterfaces";
 /// 標準ライブラリのモジュールの名前。インタフェースのファイル名・`.swiftmodule` の名前になる。
 const SWIFT_STANDARD_LIBRARY_MODULE: &str = "Swift";
 
-/// compare / scan の間だけ共有する、Swift の型名の使用位置への definition / hover の答えと、
-/// `typealias` を宣言側で開いた答え。
+/// compare / scan の間だけ共有する、Swift の型名の使用位置への definition / hover の答え、
+/// `typealias` を宣言側で開いた答え、生成インタフェースのファイル名・内容の照合結果。
 ///
 /// **開いた答えは宣言の場所で、使用位置への答えは使用位置で決まるので、どちらもチャンクごとに
 /// 尋ね直さない**（`rules/architecture.md`「ファイル単位で決まる答えをチャンク単位で
@@ -436,7 +441,8 @@ const SWIFT_STANDARD_LIBRARY_MODULE: &str = "Swift";
 /// サーバに見せたワークスペースで決まる。持ち主は `pipeline`。
 #[derive(Debug, Default)]
 pub struct SwiftDeclarationCache {
-    sources: HashMap<std::path::PathBuf, Result<String, UnopenedReason>>,
+    sources: HashMap<PathBuf, Result<String, UnopenedReason>>,
+    generated_interfaces: SwiftGeneratedInterfaces,
     opened: Vec<(DeclarationSite, SwiftOpenedType, usize)>,
     named_sites: HashMap<SwiftUseSite, SwiftNamedSite>,
 }
@@ -457,15 +463,156 @@ enum SwiftNamedSite {
     Alias(DeclarationSite),
 }
 
+/// 同じファイル名・内容の生成インタフェースには、セッション内で同じ番号を振る。
+/// ファイルの中身は 1 つだけ保持し、同じパスは読み直さない。
+#[derive(Debug, Default)]
+struct SwiftGeneratedInterfaces {
+    by_path: HashMap<PathBuf, Option<Arc<SwiftGeneratedInterface>>>,
+    by_file_name: HashMap<OsString, HashMap<Arc<str>, Arc<SwiftGeneratedInterface>>>,
+    next_id: usize,
+}
+
+#[derive(Debug)]
+struct SwiftGeneratedInterface {
+    id: usize,
+    source: Arc<str>,
+    line_starts: Vec<usize>,
+}
+
+impl SwiftGeneratedInterface {
+    fn new(id: usize, source: Arc<str>) -> Self {
+        // 宣言ごとにファイル先頭から行を数え直さない。
+        let line_starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect();
+        Self {
+            id,
+            source,
+            line_starts,
+        }
+    }
+
+    fn contains_declaration_position(&self, position: SourcePosition) -> bool {
+        let Some(&start) = self.line_starts.get(position.line().to_index()) else {
+            return false;
+        };
+        let Some(line) = self.source[start..].lines().next() else {
+            return false;
+        };
+        let mut column = 0;
+        for character in line.chars() {
+            if column == position.character() {
+                return true;
+            }
+            column += character.len_utf16();
+            if column > position.character() {
+                return false;
+            }
+        }
+        // 行末や空行、サロゲートペアの途中は宣言の開始位置にしない。
+        false
+    }
+}
+
+impl SwiftGeneratedInterfaces {
+    fn interface_of(&mut self, path: &Path, file_name: &OsStr) -> Option<&SwiftGeneratedInterface> {
+        self.by_path
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                let source = source_of(path).ok()?;
+                let by_content = self.by_file_name.entry(file_name.to_owned()).or_default();
+                // 借用した本文を完全一致で照合し、新しい本文にだけ共有領域を割り当てる。
+                if let Some(interface) = by_content.get(source.as_str()) {
+                    return Some(Arc::clone(interface));
+                }
+                let source = Arc::<str>::from(source);
+                let interface = Arc::new(SwiftGeneratedInterface::new(
+                    self.next_id,
+                    Arc::clone(&source),
+                ));
+                self.next_id += 1;
+                by_content.insert(source, Arc::clone(&interface));
+                Some(interface)
+            })
+            .as_deref()
+    }
+}
+
+/// 実測した `sourcekit-lsp/GeneratedInterfaces/<10 進数>/<Module>.swiftinterface` の形だけを
+/// 扱う。一時ディレクトリの起点は OS や環境で変わるので問わない。
+fn swift_generated_interface_file_name_of(path: &Path) -> Option<&OsStr> {
+    if path.extension()? != SWIFT_INTERFACE_EXTENSION {
+        return None;
+    }
+    let hash_dir = path.parent()?;
+    let hash = hash_dir.file_name()?.to_str()?;
+    let generated_dir = hash_dir.parent()?;
+    if hash.is_empty()
+        || !hash.bytes().all(|byte| byte.is_ascii_digit())
+        || generated_dir.file_name()? != SWIFT_GENERATED_INTERFACES_DIRECTORY
+        || generated_dir.parent()?.file_name()? != "sourcekit-lsp"
+    {
+        return None;
+    }
+    path.file_name()
+}
+
 impl SwiftDeclarationCache {
     /// 宣言側のソース。読めなければその理由（何度尋ねても同じなので覚える）。
-    fn source_of(&mut self, path: &std::path::Path) -> Result<String, UnopenedReason> {
+    fn source_of(&mut self, path: &Path) -> Result<String, UnopenedReason> {
+        if let Some(file_name) = swift_generated_interface_file_name_of(path) {
+            return self
+                .generated_interfaces
+                .interface_of(path, file_name)
+                .map(|interface| interface.source.to_string())
+                .ok_or(UnopenedReason::UnreadableDeclaringDocument);
+        }
         self.sources
             .entry(path.to_owned())
             .or_insert_with(|| {
                 source_of(path).map_err(|_| UnopenedReason::UnreadableDeclaringDocument)
             })
             .clone()
+    }
+
+    /// その宣言の場所を Swift の型シグネチャで比較する答えにする。
+    ///
+    /// sourcekit-lsp は尋ねたドキュメントごとに生成先を変える。標準ライブラリは従来どおり
+    /// ファイル名と位置で持つ。それ以外は **ファイル名と内容の一致**が確認できたときだけ
+    /// 生成先を無視する。行の範囲外や文字の途中にある位置も、同じ宣言の証拠にしない。
+    pub(crate) fn declared_resolution_of(&mut self, site: &DeclarationSite) -> SwiftTypeResolution {
+        let path = site.path();
+        let position = site.position();
+        let standard = is_swift_standard_library_site(site);
+        // 宣言の代わりに生成ファイルの先頭を返すことがある（6.4.2）。同じ型の証拠にしない。
+        let at_start = position.line().to_index() == 0 && position.character() == 0;
+        let generated = if standard || at_start {
+            None
+        } else {
+            swift_generated_interface_file_name_of(path)
+                .and_then(|name| self.generated_interfaces.interface_of(path, name))
+                .filter(|interface| interface.contains_declaration_position(position))
+        };
+        let identity = match generated {
+            Some(interface) => format!(
+                "@swift-interface({}, {}, {})",
+                interface.id,
+                position.line(),
+                position.character()
+            ),
+            None => {
+                let path = match path.file_name() {
+                    Some(file_name) if standard => Path::new(file_name),
+                    _ => path,
+                };
+                format!(
+                    "@type({path:?}, {}, {})",
+                    position.line(),
+                    position.character()
+                )
+            }
+        };
+        SwiftTypeResolution::Declared { identity, standard }
     }
 }
 
@@ -495,7 +642,7 @@ pub(crate) fn swift_traced_type_names_of(
     type_references: &[TypeReference],
 ) -> Result<TracedTypeNames, ClientError> {
     let mut declared = Vec::new();
-    let mut opened = HashMap::new();
+    let mut resolved = HashMap::new();
     let mut unopened = Vec::new();
     let mut opener = SwiftAliasOpener {
         session,
@@ -505,48 +652,22 @@ pub(crate) fn swift_traced_type_names_of(
 
     for reference in type_references {
         let name = reference.name().to_owned();
-        match opener.traced_at(document, reference)? {
-            Ok(SwiftTraced::Declared(site)) => declared.push(TypeDeclaration::new(name, site)),
-            Ok(SwiftTraced::Opened(site, right, _)) => {
-                opened.insert(name.clone(), right);
-                declared.push(TypeDeclaration::new(name, site));
+        let (site, resolution) = match opener.traced_at(document, reference)? {
+            Ok(SwiftTraced::Declared(site)) => {
+                let resolution = opener.cache.declared_resolution_of(&site);
+                (site, resolution)
             }
-            Err(reason) => unopened.push(UnopenedTypeName::new(name, reason)),
-        }
+            Ok(SwiftTraced::Opened(site, right, _)) => (site, SwiftTypeResolution::Opened(right)),
+            Err(reason) => {
+                unopened.push(UnopenedTypeName::new(name, reason));
+                continue;
+            }
+        };
+        resolved.insert(name.clone(), resolution);
+        declared.push(TypeDeclaration::new(name, site));
     }
 
-    Ok(TracedTypeNames::new(declared, unopened).with_resolved(ResolvedTypes::of_swift(opened)))
-}
-
-/// その宣言の場所を、Swift の型シグネチャに置く答えにする。
-///
-/// **宣言の場所の綴りは Rust と同じ形**（`rules/naming.md` の `declared type identity`）。
-/// 型名の綴りとは衝突しない（`@` で始まる型名は書けない）。
-///
-/// **標準ライブラリの宣言は、パスのディレクトリを落としてファイル名と位置で持つ。**
-/// sourcekit-lsp 6.4.2 は生成インタフェースを**尋ねたドキュメントごとに別のディレクトリ**
-/// （`GeneratedInterfaces/<ハッシュ>/Swift.Math.Integers.swiftinterface`）に置き、同じ `Int` でも
-/// 使用側のファイルと `typealias` の宣言側のファイルで別のパスを返す（中の位置は同じ。実測）。
-/// パスのまま比べると、別のファイルの `typealias Money = Int` が `Int` と重ならない。
-///
-/// **Why not（標準ライブラリ以外の生成インタフェースも同じ形にする）**: モジュールごとに
-/// 生成インタフェースの中身が同じかは確かめていない（Issue #522）。違えば、別の型が同じ位置に
-/// 重なる（偽陽性）。
-pub(crate) fn swift_declared_resolution_of(site: &DeclarationSite) -> SwiftTypeResolution {
-    let standard = is_swift_standard_library_site(site);
-    let path = match site.path().file_name() {
-        Some(file_name) if standard => std::path::Path::new(file_name),
-        _ => site.path(),
-    };
-    SwiftTypeResolution::Declared {
-        identity: format!(
-            "@type({:?}, {}, {})",
-            path,
-            site.position().line(),
-            site.position().character()
-        ),
-        standard,
-    }
+    Ok(TracedTypeNames::new(declared, unopened).with_resolved(ResolvedTypes::of_swift(resolved)))
 }
 
 /// Swift の型名 1 つを辿った答え。
@@ -727,7 +848,7 @@ impl SwiftAliasOpener<'_> {
         let mut depth = 1;
         for reference in alias.references() {
             let resolution = match self.traced_at(declaring, reference)? {
-                Ok(SwiftTraced::Declared(site)) => swift_declared_resolution_of(&site),
+                Ok(SwiftTraced::Declared(site)) => self.cache.declared_resolution_of(&site),
                 Ok(SwiftTraced::Opened(_, right, inner)) => {
                     depth = depth.max(inner + 1);
                     SwiftTypeResolution::Opened(right)
@@ -2276,33 +2397,240 @@ done
 
     #[test]
     fn test_swift_standard_library_declarations_in_different_generated_directories_are_the_same() {
-        use crate::test_support::declaration_site;
-        // sourcekit-lsp は尋ねたドキュメントごとに生成インタフェースのディレクトリを変える
-        let from_use = declaration_site(
-            "/tmp/sourcekit-lsp/GeneratedInterfaces/111/Swift.Math.Integers.swiftinterface",
-            44536,
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-standard");
+        let from_use = fixture.declaration(
+            "sourcekit-lsp/GeneratedInterfaces/123/Swift.Math.Integers.swiftinterface",
+            Some("import Swift\npublic struct Int {}\n"),
         );
-        let from_alias = declaration_site(
-            "/tmp/sourcekit-lsp/GeneratedInterfaces/222/Swift.Math.Integers.swiftinterface",
-            44536,
+        let from_alias = fixture.declaration(
+            "sourcekit-lsp/GeneratedInterfaces/456/Swift.Math.Integers.swiftinterface",
+            Some("import Swift\npublic struct Int {}\npublic struct Extra {}\n"),
         );
+        // 従来の標準ライブラリの照合は、ファイル名と位置だけで行う。
+        let mut cache = SwiftDeclarationCache::default();
         assert_eq!(
-            swift_declared_resolution_of(&from_use),
-            swift_declared_resolution_of(&from_alias)
+            cache.declared_resolution_of(&from_use),
+            cache.declared_resolution_of(&from_alias)
         );
+    }
 
-        // 対照: 標準ライブラリでないモジュールはディレクトリごと比べる（Issue #522）
-        let foundation = |directory: &str| {
-            declaration_site(
-                &format!(
-                    "/tmp/sourcekit-lsp/GeneratedInterfaces/{directory}/Foundation.swiftinterface"
-                ),
-                10,
-            )
-        };
+    /// 実ファイルで内容の照合と、読めない場所のフォールバックを確かめる。
+    struct SwiftInterfaceFixtures(PathBuf);
+
+    impl SwiftInterfaceFixtures {
+        fn new(test: &str) -> Self {
+            let root = std::env::temp_dir().join(format!("dryguard-{}-{test}", std::process::id()));
+            std::fs::create_dir(&root).expect("一時ディレクトリを作れる");
+            Self(root)
+        }
+
+        fn declaration(&self, relative: &str, source: Option<&str>) -> DeclarationSite {
+            self.site(relative, source, 2, "public struct ")
+        }
+
+        fn site(
+            &self,
+            relative: &str,
+            source: Option<&str>,
+            row: usize,
+            prefix: &str,
+        ) -> DeclarationSite {
+            let path = self.0.join(relative);
+            if let Some(source) = source {
+                std::fs::create_dir_all(path.parent().expect("親ディレクトリがある"))
+                    .expect("生成先ディレクトリを作れる");
+                std::fs::write(&path, source).expect("インタフェースを書ける");
+            }
+            let line = crate::line_number::LineNumber::new(row).expect("正の行番号");
+            let position = SourcePosition::from_preceding_text(line, prefix);
+            DeclarationSite::new(&path, position).expect("絶対パス")
+        }
+    }
+
+    impl Drop for SwiftInterfaceFixtures {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const FIRST_SWIFT_INTERFACE: &str =
+        "sourcekit-lsp/GeneratedInterfaces/123/Framework.swiftinterface";
+    const SECOND_SWIFT_INTERFACE: &str =
+        "sourcekit-lsp/GeneratedInterfaces/456/Framework.swiftinterface";
+    const SWIFT_INTERFACE_SOURCE: &str = "import Swift\npublic struct Process {}\n";
+
+    #[test]
+    fn test_swift_generated_interface_identifies_equal_contents_across_directories() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-equal");
+        let first = fixture.declaration(FIRST_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE));
+        let second = fixture.declaration(SECOND_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE));
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_eq!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_different_contents_do_not_identify_the_same_type() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-different");
+        let first = fixture.declaration(FIRST_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE));
+        let second = fixture.declaration(
+            SECOND_SWIFT_INTERFACE,
+            Some("import Swift\npublic struct Process {}\npublic struct Extra {}\n"),
+        );
+        let mut cache = SwiftDeclarationCache::default();
+
         assert_ne!(
-            swift_declared_resolution_of(&foundation("111")),
-            swift_declared_resolution_of(&foundation("222"))
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_different_filenames_do_not_identify_the_same_type() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-modules");
+        let first = fixture.declaration(FIRST_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE));
+        let second = fixture.declaration(
+            "sourcekit-lsp/GeneratedInterfaces/456/Other.swiftinterface",
+            Some(SWIFT_INTERFACE_SOURCE),
+        );
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_ne!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_different_declaration_positions_remain_distinct() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-positions");
+        let source = "import Swift\npublic struct Process {}; public struct Pipe {}\npublic struct File {}\n";
+        let first = fixture.declaration(FIRST_SWIFT_INTERFACE, Some(source));
+        let later_column = fixture.site(
+            SECOND_SWIFT_INTERFACE,
+            Some(source),
+            2,
+            "public struct Process {}; public struct ",
+        );
+        let later_line = fixture.site(SECOND_SWIFT_INTERFACE, None, 3, "public struct ");
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_ne!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&later_column)
+        );
+        assert_ne!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&later_line)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_positions_outside_line_text_keep_the_original_site() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-invalid-positions");
+        let source = "import Swift\r\n🦀X\r\n";
+        fixture.declaration(FIRST_SWIFT_INTERFACE, Some(source));
+        fixture.declaration(SECOND_SWIFT_INTERFACE, Some(source));
+        let mut cache = SwiftDeclarationCache::default();
+
+        for (row, prefix) in [(100, ""), (2, "abcd"), (2, "abc"), (2, "a"), (3, "")] {
+            let first = fixture.site(FIRST_SWIFT_INTERFACE, None, row, prefix);
+            let second = fixture.site(SECOND_SWIFT_INTERFACE, None, row, prefix);
+
+            assert_ne!(
+                cache.declared_resolution_of(&first),
+                cache.declared_resolution_of(&second),
+                "line {row}, UTF-16 column {}",
+                prefix.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_swift_generated_interface_accepts_utf16_position_after_a_surrogate_pair() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-utf16");
+        let source = "import Swift\r\n/* 🦀 */ public struct Process {}\r\n";
+        let prefix = "/* 🦀 */ public struct ";
+        let first = fixture.site(FIRST_SWIFT_INTERFACE, Some(source), 2, prefix);
+        let second = fixture.site(SECOND_SWIFT_INTERFACE, Some(source), 2, prefix);
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_eq!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_without_a_readable_file_keeps_the_original_site() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-unreadable");
+        let first = fixture.declaration(FIRST_SWIFT_INTERFACE, None);
+        let second = fixture.declaration(SECOND_SWIFT_INTERFACE, None);
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_ne!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_locations_outside_the_generated_layout_keep_the_original_site()
+     {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-layout");
+        let mut cache = SwiftDeclarationCache::default();
+        for pattern in [
+            "toolchain/Framework.swiftmodule/{id}/Framework.swiftinterface",
+            "repo/GeneratedInterfaces/{id}/Framework.swiftinterface",
+            "sourcekit-lsp/OtherInterfaces/{id}/Framework.swiftinterface",
+            "sourcekit-lsp/GeneratedInterfaces/hash-{id}/Framework.swiftinterface",
+            "sourcekit-lsp/GeneratedInterfaces/{id}/nested/Framework.swiftinterface",
+            "sourcekit-lsp/GeneratedInterfaces/{id}/Framework.swift",
+        ] {
+            let first = fixture.declaration(
+                &pattern.replace("{id}", "123"),
+                Some(SWIFT_INTERFACE_SOURCE),
+            );
+            let second = fixture.declaration(
+                &pattern.replace("{id}", "456"),
+                Some(SWIFT_INTERFACE_SOURCE),
+            );
+
+            assert_ne!(
+                cache.declared_resolution_of(&first),
+                cache.declared_resolution_of(&second),
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_swift_generated_interface_file_start_does_not_identify_a_declaration() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-file-start");
+        let first = fixture.site(FIRST_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE), 1, "");
+        let second = fixture.site(SECOND_SWIFT_INTERFACE, Some(SWIFT_INTERFACE_SOURCE), 1, "");
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_ne!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_declaration_later_in_the_first_line_is_identified() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-first-line");
+        let source = "public struct Process {}\n";
+        let first = fixture.site(FIRST_SWIFT_INTERFACE, Some(source), 1, "public struct ");
+        let second = fixture.site(SECOND_SWIFT_INTERFACE, Some(source), 1, "public struct ");
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_eq!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
         );
     }
 

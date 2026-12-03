@@ -20,13 +20,13 @@ use crate::lsp::{ClientError, HoverOutcome, Session, SignatureText, SourceDocume
 use crate::semantics::resolved_type::{
     ResolvedTypes, RustDeclarationCache, SwiftDeclarationCache, TracedTypeNames, TypeDeclaration,
     UnopenedReason, java_traced_type_names_of, rust_traced_type_names_of, swift_alias_reason_of,
-    swift_declared_resolution_of, swift_traced_type_names_of,
+    swift_traced_type_names_of,
 };
 use crate::source_position::SourcePosition;
 use crate::syntax::chunk::{AnnotatedPositions, OverloadDeclaration, TypeAnnotation};
 use crate::syntax::java_callable::{JavaCallable, JavaEnclosingType};
 use crate::syntax::rust_callable::RustCallable;
-use crate::syntax::swift_callable::{SwiftCallable, SwiftEnclosingType, SwiftTypeResolution};
+use crate::syntax::swift_callable::{SwiftCallable, SwiftEnclosingType};
 use crate::syntax::type_reference::TypeReference;
 use crate::syntax::type_spelling::{names_only_types, substituted_spelling_of, type_name_spans_of};
 use crate::syntax::type_structure::{Callable, SignatureKind, TypeStructure};
@@ -442,7 +442,7 @@ pub(crate) fn swift_type_signature_outcome_of(
 /// `Self` → 辿った記録の無い型名の順に見て、どれにも当たらなければ比べられる形にする。
 ///
 /// **辿った型名は宣言の場所で比べる**（`semantics::resolved_type` の
-/// `swift_declared_resolution_of`）。開いた `typealias` は右辺に置き換える。省略形の名前が
+/// `SwiftDeclarationCache::declared_resolution_of`）。開いた `typealias` は右辺に置き換える。省略形の名前が
 /// 標準ライブラリを指すかも辿った宣言の場所で決める。辿れなかった名前は利用者の型として
 /// 型名に残り、下の順で測れない側へ倒れる。
 pub(crate) fn swift_normalized_outcome_of(
@@ -450,16 +450,7 @@ pub(crate) fn swift_normalized_outcome_of(
     traced: &TracedTypeNames,
     enclosing_type: Option<&SwiftEnclosingType>,
 ) -> TypeSignatureOutcome {
-    let resolve = |name: &str| {
-        if let Some(right) = traced.resolved().swift_type_of(name) {
-            return Some(SwiftTypeResolution::Opened(right.clone()));
-        }
-        traced
-            .declared()
-            .iter()
-            .find(|declaration| declaration.name() == name)
-            .map(|declaration| swift_declared_resolution_of(declaration.site()))
-    };
+    let resolve = |name: &str| traced.resolved().swift_type_of(name).cloned();
     let Some(callable) =
         SwiftCallable::from_spelling(signature_text.as_str(), &resolve, enclosing_type)
     else {
@@ -490,7 +481,7 @@ pub(crate) fn swift_normalized_outcome_of(
         };
     }
 
-    // 宣言の場所は型名の位置に置いてある（`swift_declared_resolution_of`）。名前で引く一覧を
+    // 宣言の場所は型名の位置に置いてある（`SwiftDeclarationCache::declared_resolution_of`）。名前で引く一覧を
     // 重ねると、`typealias` の名前と右辺の型名の宣言が食い違い、同じ型が重ならない
     TypeSignatureOutcome::Normalized(OverloadSet::of_one(TypeSignature {
         chunk_type: ComparedChunkType::Swift(callable),
@@ -1160,7 +1151,7 @@ pub struct TypeSignature {
     /// **書かれ方の違いが型の違いに見える**（`syntax::type_structure`）。
     chunk_type: ComparedChunkType,
     /// 綴りに残った型名が、それぞれどこで宣言されているか。**名前順**。
-    /// **Swift では空。** 宣言の場所は型名の位置に置いてある（`swift_declared_resolution_of`）。
+    /// **Swift では空。** 宣言の場所は型名の位置に置いてある（`SwiftDeclarationCache::declared_resolution_of`）。
     ///
     /// **綴りは書いた人の位置に依存する。** 別々のモジュールが同じ局所名で構造の違う型を
     /// export していると、hover はどちらも `User` と返す。綴りだけを比べると、
@@ -1818,7 +1809,7 @@ mod tests {
     use super::*;
 
     use crate::semantics::resolved_type::{UnopenedTypeName, is_swift_standard_library_site};
-    use crate::syntax::swift_callable::SwiftAliasSource;
+    use crate::syntax::swift_callable::{SwiftAliasSource, SwiftTypeResolution};
     use crate::test_support::{declaration_site, overload_count, signature_text};
 
     /// テストが渡す綴りは読み取れる前提で組み立てる。**書かれた型名はすべて辿れた前提。**
@@ -4143,16 +4134,37 @@ mod tests {
         signature
     }
 
+    /// Swift の宣言を辿った記録。型シグネチャにはパスではなく解決済みの答えを渡す。
+    fn swift_traced(declarations: Vec<TypeDeclaration>) -> TracedTypeNames {
+        swift_traced_with_resolutions(declarations, [])
+    }
+
+    fn swift_traced_with_resolutions(
+        declarations: Vec<TypeDeclaration>,
+        additional: impl IntoIterator<Item = (String, SwiftTypeResolution)>,
+    ) -> TracedTypeNames {
+        let mut cache = SwiftDeclarationCache::default();
+        let resolutions = ResolvedTypes::of_swift(
+            declarations
+                .iter()
+                .map(|declaration| {
+                    (
+                        declaration.name().to_owned(),
+                        cache.declared_resolution_of(declaration.site()),
+                    )
+                })
+                .chain(additional),
+        );
+        TracedTypeNames::new(declarations, Vec::new()).with_resolved(resolutions)
+    }
+
     /// 標準ライブラリの `Int` / `Optional` / `Void` を辿った記録。
     fn swift_standard() -> TracedTypeNames {
-        TracedTypeNames::new(
-            vec![
-                declared("Int", SWIFT_INTERFACE, 10),
-                declared("Optional", SWIFT_INTERFACE, 20),
-                declared("Void", SWIFT_INTERFACE, 30),
-            ],
-            Vec::new(),
-        )
+        swift_traced(vec![
+            declared("Int", SWIFT_INTERFACE, 10),
+            declared("Optional", SWIFT_INTERFACE, 20),
+            declared("Void", SWIFT_INTERFACE, 30),
+        ])
     }
 
     #[test]
@@ -4198,13 +4210,10 @@ mod tests {
     #[test]
     fn test_swift_optional_declared_in_user_code_is_not_the_sugar() {
         // 利用者のモジュールが `Optional` を宣言し直した形。名前だけで省略形と重ねない
-        let traced = TracedTypeNames::new(
-            vec![
-                declared("Int", SWIFT_INTERFACE, 10),
-                declared("Optional", "/repo/Sources/Shop/Optional.swift", 1),
-            ],
-            Vec::new(),
-        );
+        let traced = swift_traced(vec![
+            declared("Int", SWIFT_INTERFACE, 10),
+            declared("Optional", "/repo/Sources/Shop/Optional.swift", 1),
+        ]);
 
         let sugar = swift_signature("func f(x: Int?) -> Int", &traced);
         let named = swift_signature("func f(x: Optional<Int>) -> Int", &traced);
@@ -4214,14 +4223,8 @@ mod tests {
 
     #[test]
     fn test_swift_same_spelling_declared_in_different_files_is_not_unifiable() {
-        let in_shop = TracedTypeNames::new(
-            vec![declared("Money", "/repo/Sources/Shop/Money.swift", 1)],
-            Vec::new(),
-        );
-        let in_bank = TracedTypeNames::new(
-            vec![declared("Money", "/repo/Sources/Bank/Money.swift", 1)],
-            Vec::new(),
-        );
+        let in_shop = swift_traced(vec![declared("Money", "/repo/Sources/Shop/Money.swift", 1)]);
+        let in_bank = swift_traced(vec![declared("Money", "/repo/Sources/Bank/Money.swift", 1)]);
 
         let shop = swift_signature("func f(x: Money)", &in_shop);
         let bank = swift_signature("func f(x: Money)", &in_bank);
@@ -4254,20 +4257,20 @@ mod tests {
             "typealias ",
         );
         let alias = SwiftAliasSource::from_source(&source, position).expect("読める typealias");
-        let right_side = swift_declared_resolution_of(&declaration_site(SWIFT_INTERFACE, line));
+        let right_side = SwiftDeclarationCache::default()
+            .declared_resolution_of(&declaration_site(SWIFT_INTERFACE, line));
         let opened = alias
             .opened_with(&|_| Some(right_side.clone()))
             .expect("開ける右辺");
 
-        TracedTypeNames::new(
+        swift_traced_with_resolutions(
             vec![
                 declared("Int", SWIFT_INTERFACE, 10),
                 declared("Double", SWIFT_INTERFACE, 50),
                 declared("Money", "/repo/Sources/Shop/Money.swift", 1),
             ],
-            Vec::new(),
+            [("Money".to_owned(), SwiftTypeResolution::Opened(opened))],
         )
-        .with_resolved(ResolvedTypes::of_swift([("Money".to_owned(), opened)]))
     }
 
     #[test]
@@ -4324,10 +4327,11 @@ mod tests {
 
     #[test]
     fn test_swift_self_is_site_dependent() {
-        let traced = TracedTypeNames::new(
-            vec![declared("Wallet", "/repo/Sources/Shop/Wallet.swift", 1)],
-            Vec::new(),
-        );
+        let traced = swift_traced(vec![declared(
+            "Wallet",
+            "/repo/Sources/Shop/Wallet.swift",
+            1,
+        )]);
 
         assert_eq!(
             swift_normalized_outcome_of(
@@ -4341,27 +4345,21 @@ mod tests {
 
     /// 標準ライブラリの記録に、`Array` と、`module` に宣言した `Money` を足した記録。
     fn swift_with_money(module: &str) -> TracedTypeNames {
-        TracedTypeNames::new(
-            vec![
-                declared("Int", SWIFT_INTERFACE, 10),
-                declared("Array", SWIFT_INTERFACE, 40),
-                declared("Money", &format!("/repo/Sources/{module}/Money.swift"), 1),
-            ],
-            Vec::new(),
-        )
+        swift_traced(vec![
+            declared("Int", SWIFT_INTERFACE, 10),
+            declared("Array", SWIFT_INTERFACE, 40),
+            declared("Money", &format!("/repo/Sources/{module}/Money.swift"), 1),
+        ])
     }
 
     #[test]
     fn test_swift_untraced_right_side_of_a_receiver_constraint_is_untraced() {
         // 右辺の `Money` はどのファイルの `Money` か綴りでは言えないので、辿った記録が要る
         let enclosing = SwiftEnclosingType::new("Array where Element == Money");
-        let without_money = TracedTypeNames::new(
-            vec![
-                declared("Int", SWIFT_INTERFACE, 10),
-                declared("Array", SWIFT_INTERFACE, 40),
-            ],
-            Vec::new(),
-        );
+        let without_money = swift_traced(vec![
+            declared("Int", SWIFT_INTERFACE, 10),
+            declared("Array", SWIFT_INTERFACE, 40),
+        ]);
 
         assert_eq!(
             swift_normalized_outcome_of(
