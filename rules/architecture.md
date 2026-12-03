@@ -339,7 +339,9 @@ typeDefinition は型名の位置に `null` を返すので、Rust と同じく 
 UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ `PackagePlugin` や `Foundation` でも尋ねた
 ドキュメントごとに別の生成先へ置く。比較対象は実測した `sourcekit-lsp/GeneratedInterfaces/<10 進数>/<Module>.swiftinterface`
 の形で、ファイルを読めない場合・形式が違う場合・宣言の代わりに返るファイル先頭では元のパスを使う。
+行が存在しない場合や UTF-16 列が行の文字の開始位置を指さない場合も、元のパスを使う。
 ファイル名・本文の照合結果はパスごとにセッション内で覚え、直接参照とエイリアスの右辺で共有する。
+同名のファイルは借用した本文で照合し、未登録の本文にだけ共有領域と行の索引を作る。
 辿った先がエイリアスかは**使用位置への hover**
 （`typealias Amount = Int` / `public typealias Cost = Double`。修飾子の後ろの語で見る）で見分け、
 `syntax::swift_callable::SwiftAliasSource` が宣言側のソースの右辺を読み、右辺の型名を**宣言側の位置から**

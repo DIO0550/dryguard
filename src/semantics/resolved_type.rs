@@ -467,14 +467,51 @@ enum SwiftNamedSite {
 /// ファイルの中身は 1 つだけ保持し、同じパスは読み直さない。
 #[derive(Debug, Default)]
 struct SwiftGeneratedInterfaces {
-    by_path: HashMap<PathBuf, Option<SwiftGeneratedInterface>>,
-    by_content: HashMap<(OsString, Arc<str>), usize>,
+    by_path: HashMap<PathBuf, Option<Arc<SwiftGeneratedInterface>>>,
+    by_file_name: HashMap<OsString, HashMap<Arc<str>, Arc<SwiftGeneratedInterface>>>,
+    next_id: usize,
 }
 
 #[derive(Debug)]
 struct SwiftGeneratedInterface {
     id: usize,
     source: Arc<str>,
+    line_starts: Vec<usize>,
+}
+
+impl SwiftGeneratedInterface {
+    fn new(id: usize, source: Arc<str>) -> Self {
+        // 宣言ごとにファイル先頭から行を数え直さない。
+        let line_starts = std::iter::once(0)
+            .chain(source.match_indices('\n').map(|(offset, _)| offset + 1))
+            .collect();
+        Self {
+            id,
+            source,
+            line_starts,
+        }
+    }
+
+    fn contains_declaration_position(&self, position: SourcePosition) -> bool {
+        let Some(&start) = self.line_starts.get(position.line().to_index()) else {
+            return false;
+        };
+        let Some(line) = self.source[start..].lines().next() else {
+            return false;
+        };
+        let mut column = 0;
+        for character in line.chars() {
+            if column == position.character() {
+                return true;
+            }
+            column += character.len_utf16();
+            if column > position.character() {
+                return false;
+            }
+        }
+        // 行末や空行、サロゲートペアの途中は宣言の開始位置にしない。
+        false
+    }
 }
 
 impl SwiftGeneratedInterfaces {
@@ -483,20 +520,21 @@ impl SwiftGeneratedInterfaces {
             .entry(path.to_owned())
             .or_insert_with(|| {
                 let source = source_of(path).ok()?;
-                let key = (file_name.to_owned(), Arc::<str>::from(source));
-                // ハッシュが一致するだけでは等しいとしない。Map は名前・本文の等値も確かめる。
-                if let Some(((_, source), &id)) = self.by_content.get_key_value(&key) {
-                    return Some(SwiftGeneratedInterface {
-                        id,
-                        source: Arc::clone(source),
-                    });
+                let by_content = self.by_file_name.entry(file_name.to_owned()).or_default();
+                // 借用した本文を完全一致で照合し、新しい本文にだけ共有領域を割り当てる。
+                if let Some(interface) = by_content.get(source.as_str()) {
+                    return Some(Arc::clone(interface));
                 }
-                let id = self.by_content.len();
-                let source = Arc::clone(&key.1);
-                self.by_content.insert(key, id);
-                Some(SwiftGeneratedInterface { id, source })
+                let source = Arc::<str>::from(source);
+                let interface = Arc::new(SwiftGeneratedInterface::new(
+                    self.next_id,
+                    Arc::clone(&source),
+                ));
+                self.next_id += 1;
+                by_content.insert(source, Arc::clone(&interface));
+                Some(interface)
             })
-            .as_ref()
+            .as_deref()
     }
 }
 
@@ -541,7 +579,7 @@ impl SwiftDeclarationCache {
     ///
     /// sourcekit-lsp は尋ねたドキュメントごとに生成先を変える。標準ライブラリは従来どおり
     /// ファイル名と位置で持つ。それ以外は **ファイル名と内容の一致**が確認できたときだけ
-    /// 生成先を無視する。違う内容を位置だけで比較すると別の型が重なる。
+    /// 生成先を無視する。行の範囲外や文字の途中にある位置も、同じ宣言の証拠にしない。
     pub(crate) fn declared_resolution_of(&mut self, site: &DeclarationSite) -> SwiftTypeResolution {
         let path = site.path();
         let position = site.position();
@@ -553,6 +591,7 @@ impl SwiftDeclarationCache {
         } else {
             swift_generated_interface_file_name_of(path)
                 .and_then(|name| self.generated_interfaces.interface_of(path, name))
+                .filter(|interface| interface.contains_declaration_position(position))
         };
         let identity = match generated {
             Some(interface) => format!(
@@ -2486,6 +2525,42 @@ done
         assert_ne!(
             cache.declared_resolution_of(&first),
             cache.declared_resolution_of(&later_line)
+        );
+    }
+
+    #[test]
+    fn test_swift_generated_interface_positions_outside_line_text_keep_the_original_site() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-invalid-positions");
+        let source = "import Swift\r\n🦀X\r\n";
+        fixture.declaration(FIRST_SWIFT_INTERFACE, Some(source));
+        fixture.declaration(SECOND_SWIFT_INTERFACE, Some(source));
+        let mut cache = SwiftDeclarationCache::default();
+
+        for (row, prefix) in [(100, ""), (2, "abcd"), (2, "abc"), (2, "a"), (3, "")] {
+            let first = fixture.site(FIRST_SWIFT_INTERFACE, None, row, prefix);
+            let second = fixture.site(SECOND_SWIFT_INTERFACE, None, row, prefix);
+
+            assert_ne!(
+                cache.declared_resolution_of(&first),
+                cache.declared_resolution_of(&second),
+                "line {row}, UTF-16 column {}",
+                prefix.len()
+            );
+        }
+    }
+
+    #[test]
+    fn test_swift_generated_interface_accepts_utf16_position_after_a_surrogate_pair() {
+        let fixture = SwiftInterfaceFixtures::new("swift-interface-utf16");
+        let source = "import Swift\r\n/* 🦀 */ public struct Process {}\r\n";
+        let prefix = "/* 🦀 */ public struct ";
+        let first = fixture.site(FIRST_SWIFT_INTERFACE, Some(source), 2, prefix);
+        let second = fixture.site(SECOND_SWIFT_INTERFACE, Some(source), 2, prefix);
+        let mut cache = SwiftDeclarationCache::default();
+
+        assert_eq!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
         );
     }
 
