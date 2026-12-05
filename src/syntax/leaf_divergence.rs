@@ -408,8 +408,9 @@ impl<'tree> SpellingContext<'tree, '_> {
     /// リテラル 1 つの綴り。Swift の複数行の文字列は、閉じる区切りの前の空白を各行から外す
     /// （[`swift_dedented_spelling_of`]）。外せない形は外す前の綴りを返す。
     ///
-    /// **文法で Swift に限る。** Java のテキストブロックも `"""` で始まるが、外す空白の決め方が違う
-    /// （閉じる区切りではなく、行の最小の字下げ）。`raw_string_literal` は Rust と種別名を共有する。
+    /// **文法で Swift に限る。** 種別名は文法ごとの名前で、`raw_string_literal` は Rust と共有する。
+    /// 今は種別と綴りの形でも他の文法は外れるが、字下げの規則は Swift のものなので、文法の更新で
+    /// 種別名や綴りの形が重なっても当てない（漏れても外さない側＝ `REVIEW` 側に倒れる）。
     fn literal_spelling_of(&self, node: Node<'_>) -> String {
         let spelling = literal_spelling_of(node, self.source);
         let swift_multi_line =
@@ -445,7 +446,8 @@ const EXTENDED_DELIMITER: char = '#';
 ///
 /// 外した後の綴りが `--explain` に出る（補間を `\(…)` に綴り直すのと同じ扱い）。
 /// `None`: 1 行目が開く区切りだけでない（一行の文字列を含む）、最後の行が空白と閉じる区切りだけで
-/// ない、または空白だけでない行がその空白で始まらない。どれも外すと値の違いを消しうるので、
+/// ない、またはどれかの行がその空白で始まらず、空白だけの行としてもその空白の先頭部分でない。
+/// どれも外すと値の違いを消しうるので、
 /// 呼び出し側は外す前の綴りで比べる（違いが残る `REVIEW` 側）。
 ///
 /// **Why not（空白を外せるだけ外す）**: 閉じる区切りより深い空白は値に残る。字下げの足りない行は
@@ -2072,7 +2074,7 @@ mod tests {
 
     #[test]
     fn test_leaves_of_java_text_blocks_differing_only_in_indentation_diverge() {
-        // Java のテキストブロックは外す規則が Swift と違うので、Swift の規則を当てない
+        // Java のテキストブロック（`string_literal`）は外す規則が Swift と違う。書かれたとおりに比べる
         let divergence = java_divergence(
             "class C {\n    String f() {\n        return \"\"\"\n            q\n            \"\"\";\n    }\n}",
             "class C {\n    String f() {\n            return \"\"\"\n                q\n                \"\"\";\n    }\n}",
