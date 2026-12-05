@@ -604,15 +604,18 @@ impl SwiftDeclarationCache {
     fn is_builtin_alias_site(&mut self, site: &DeclarationSite) -> bool {
         let position = site.position();
         let at_start = position.line().to_index() == 0 && position.character() == 0;
-        if !is_swift_standard_library_site(site) || at_start {
+        let standard_declaration = is_swift_standard_library_site(site) && !at_start;
+        if !standard_declaration {
             return false;
         }
         let path = site.path();
         let Some(file_name) = swift_generated_interface_file_name_of(path) else {
             return false;
         };
+        // 行の外の列は宣言の位置にしない。同じ行を別の列で指した 2 つが別の識別子になる
         self.generated_interfaces
             .interface_of(path, file_name)
+            .filter(|interface| interface.contains_declaration_position(position))
             .and_then(|interface| interface.line_of(position))
             .is_some_and(is_builtin_alias_declaration)
     }
@@ -2574,6 +2577,20 @@ done
             Some(BUILTIN_ALIAS_SOURCE),
             2,
             ALIAS_PREFIX,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_columns_outside_the_line() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-column");
+        let beyond_the_line = format!("{ALIAS_PREFIX}AnyObject{}", " ".repeat(80));
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            &beyond_the_line,
         );
 
         assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));

@@ -435,16 +435,25 @@ fn test_sourcekit_lsp_standard_library_any_object_is_compared_by_its_declaration
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
-fn test_sourcekit_lsp_any_object_spelled_with_any_or_its_module_is_not_unified_yet() {
-    // 同じ型だが、`any P` と `P`（#592）・`Swift.Int` と `Int`（#591）は今も重ならない。
-    // `AnyObject` もほかの型と同じ答えになることを固定する。直したら Unifiable へ反転する
+fn test_sourcekit_lsp_any_object_spelled_with_any_is_not_unified_yet() {
+    // 同じ型だが、`any P` と `P` は今も重ならない（#592）。`AnyObject` もほかのプロトコルと
+    // 同じ答えになることを固定する。直したら Unifiable へ反転する
     assert_eq!(
         type_signature_match_of("objected", "existentialObject"),
         TypeSignatureMatch::NotUnifiable
     );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_standard_library_types_qualified_with_the_module_are_unifiable() {
     assert_eq!(
         type_signature_match_of("objected", "qualifiedObject"),
-        TypeSignatureMatch::NotUnifiable
+        TypeSignatureMatch::Unifiable
+    );
+    assert_eq!(
+        type_signature_match_of("qualifiedInt", "doubled"),
+        TypeSignatureMatch::Unifiable
     );
 }
 

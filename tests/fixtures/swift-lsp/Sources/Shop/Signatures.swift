@@ -122,6 +122,10 @@ func qualifiedObject(value: Swift.AnyObject) -> Int {
     0
 }
 
+func qualifiedInt(value: Swift.Int) -> Int {
+    0
+}
+
 typealias SharedObject = AnyObject
 
 func sharedObject(value: SharedObject) -> Int {

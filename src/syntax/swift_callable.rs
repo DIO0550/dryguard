@@ -1705,9 +1705,9 @@ impl<'source> SwiftSpelling<'source> {
         self.type_names.insert(name);
         match resolution {
             None => SwiftType::Named(path),
-            Some(SwiftTypeResolution::Declared { identity, .. }) => {
-                SwiftType::Named(declared_path_of(identity, path))
-            }
+            Some(SwiftTypeResolution::Declared { identity, standard }) => SwiftType::Named(
+                declared_path_of(identity, without_standard_module(path, standard)),
+            ),
             Some(SwiftTypeResolution::Opened(opened)) => {
                 match self.substituted(&opened, &path, numbered_before) {
                     Ok(applied) => applied,
@@ -1889,6 +1889,27 @@ impl<'source> SwiftSpelling<'source> {
 ///
 /// **Why not（区切りを落として `Inner` と `Holder.Inner` を重ねる）**: 上の偽陽性と引き換えになる。
 /// 前の区切りが残っても、同じ綴りで書いた 2 つは今までどおり重なる（偽陰性は綴りの違いだけ）。
+/// 標準ライブラリの宣言へ辿れた `Swift.X` から、モジュールの区切りを落とした `X`。
+///
+/// **標準ライブラリへ辿れたときだけ落とす。** 宣言の場所は末尾の名前が決めるので、モジュールの
+/// 区切りを綴りのまま残すと `Swift.Int` と `Int` が重ならない。利用者が `Swift` という型を
+/// 宣言してその中の型を書いた形は、標準ライブラリを指さないので区切りを残す。
+fn without_standard_module(
+    path: Vec<(String, Vec<SwiftType>)>,
+    standard: bool,
+) -> Vec<(String, Vec<SwiftType>)> {
+    let module_qualified = match path.as_slice() {
+        [(module, module_arguments), _] => {
+            module == STANDARD_LIBRARY_MODULE && module_arguments.is_empty()
+        }
+        _ => false,
+    };
+    if !(standard && module_qualified) {
+        return path;
+    }
+    path.into_iter().skip(1).collect()
+}
+
 fn declared_path_of(
     identity: String,
     mut path: Vec<(String, Vec<SwiftType>)>,
@@ -2926,6 +2947,25 @@ mod tests {
         table: &[(&str, SwiftTypeResolution)],
     ) -> SwiftCallable {
         SwiftCallable::from_spelling(spelling, &resolving(table), None).expect("読める綴り")
+    }
+
+    #[test]
+    fn test_from_spelling_drops_the_module_of_a_standard_library_type() {
+        let table = [
+            ("Int", standard_at("Int@standard")),
+            ("Swift.Int", standard_at("Int@standard")),
+            ("Swift.Box", declared_at("Box@user")),
+        ];
+
+        assert_eq!(
+            resolved_callable_of("func f(x: Swift.Int)", &table),
+            resolved_callable_of("func f(x: Int)", &table)
+        );
+        // 利用者が宣言した `Swift` という型の中の型は、標準ライブラリを指さないので区切りを残す
+        assert_ne!(
+            resolved_callable_of("func f(x: Swift.Box)", &table),
+            resolved_callable_of("func f(x: Box)", &[("Box", declared_at("Box@user"))])
+        );
     }
 
     #[test]
