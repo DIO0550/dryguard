@@ -206,7 +206,8 @@ pub enum UnopenedReason {
     ///
     /// **Swift で開くのは、利用者のソースと sourcekit-lsp の生成インタフェースの最上位にある
     /// `typealias` だけ。** ツールチェーンの `.swiftinterface` の宣言・生成インタフェースの字下げされた
-    /// 宣言・右辺を綴らない宣言（`public typealias AnyObject`）・
+    /// 宣言・右辺を綴らない宣言（`public typealias NSRange`。標準ライブラリの `AnyObject` は
+    /// 宣言の場所で比べる）・
     /// 型変数を持ちうる宣言の中の宣言・`where` 節を持つ宣言と、ジェネリックな宣言に型引数を
     /// 当てはめられない使い方（数の不一致・境界を持つ宣言に型変数を当てる・具体的な型の関連型）は
     /// ここに来る（`swift_traced_type_names_of` / `syntax::swift_callable` の `SwiftAliasFailure`）。
@@ -416,6 +417,18 @@ const SWIFT_INTERFACE_EXTENSION: &str = "swiftinterface";
 /// （`/tmp/sourcekit-lsp/GeneratedInterfaces/<ハッシュ>/Foundation.swiftinterface`。6.4.2 で実測）。
 const SWIFT_GENERATED_INTERFACES_DIRECTORY: &str = "GeneratedInterfaces";
 
+/// 標準ライブラリの生成インタフェースが右辺を綴らずに置く `typealias` のうち、
+/// **宣言の場所で比べてよい**もの。
+///
+/// 右辺が `Builtin` の型で、利用者は `-parse-stdlib` 無しにその型を書けない。標準ライブラリで
+/// `Builtin::AnyObject` を直接指す名前は `AnyObject` だけ（Swift 6.4.2 のツールチェーンの
+/// `Swift.swiftinterface`）なので、同じ型が別の宣言の場所を持たない。
+///
+/// **Why not（右辺を綴らない宣言をすべて宣言の場所で比べる）**: `NSRange` = `_NSRange`・
+/// `PlaygroundQuickLook` = `_PlaygroundQuickLook` は右辺の型を利用者が直接書けるので、
+/// 同じ型を重ならないと答える。一覧に無い宣言は `UnopenableAlias` のまま測れない側に倒れる。
+const SWIFT_BUILTIN_ALIAS_NAMES: [&str; 1] = ["AnyObject"];
+
 /// 標準ライブラリのモジュールの名前。インタフェースのファイル名・`.swiftmodule` の名前になる。
 const SWIFT_STANDARD_LIBRARY_MODULE: &str = "Swift";
 
@@ -575,6 +588,32 @@ impl SwiftDeclarationCache {
             .clone()
     }
 
+    /// その場所が、標準ライブラリの生成インタフェースで右辺を綴らずに置かれた
+    /// [`SWIFT_BUILTIN_ALIAS_NAMES`] の `typealias` の宣言か。
+    ///
+    /// **宣言の行で見る。使用側の綴りでは見ない。** `Swift.AnyObject` と書いても、
+    /// `typealias MyObject = AnyObject` の右辺から辿っても、同じ宣言に着く。利用者が同じ名前を
+    /// 宣言し直した型（`Local.AnyObject`）は標準ライブラリの場所を指さないので当たらない。
+    ///
+    /// **生成インタフェースに限り、ファイルの先頭は数えない。** 宣言の代わりに先頭を返すことがあり
+    /// （6.4.2）、ツールチェーンのインタフェースは右辺を綴るので、どちらも同じ宣言の証拠にならない。
+    fn is_builtin_alias_site(&mut self, site: &DeclarationSite) -> bool {
+        let position = site.position();
+        let at_start = position.line().to_index() == 0 && position.character() == 0;
+        let generated = swift_generated_interface_file_name_of(site.path()).is_some();
+        let candidate = is_swift_standard_library_site(site) && generated && !at_start;
+        if !candidate {
+            return false;
+        }
+        let Ok(source) = self.source_of(site.path()) else {
+            return false;
+        };
+        source
+            .lines()
+            .nth(position.line().to_index())
+            .is_some_and(is_builtin_alias_declaration)
+    }
+
     /// その宣言の場所を Swift の型シグネチャで比較する答えにする。
     ///
     /// sourcekit-lsp は尋ねたドキュメントごとに生成先を変える。標準ライブラリは従来どおり
@@ -626,6 +665,9 @@ impl SwiftDeclarationCache {
 /// その理由で返す。宣言の場所のまま比べると `Amount`（= `Int`）と `Int` が「重ならないと
 /// 確かめた」答えになる（`rules/architecture.md`「どこまでを「取れなかった」に数えるか」）。
 /// 開いた名前は宣言の場所の一覧にも残す（辿った記録があることを答えるため）。
+///
+/// **右辺を綴らない標準ライブラリの `AnyObject` は開かずに宣言の場所で比べる**
+/// （[`SWIFT_BUILTIN_ALIAS_NAMES`]）。右辺の `Builtin` の型は利用者には書けない。
 ///
 /// **標準ライブラリの省略形の名前は、エイリアスかを見る前に通す。** `Void` は標準ライブラリの
 /// `typealias Void = ()` で、省略形として開いた形と右辺を開いた形は同じ `()` になる。先に通せば
@@ -704,6 +746,9 @@ impl SwiftAliasOpener<'_> {
     ) -> Result<Result<SwiftTraced, UnopenedReason>, ClientError> {
         match self.named_site_at(document, reference)? {
             Ok(SwiftNamedSite::Declared(site)) => Ok(Ok(SwiftTraced::Declared(site))),
+            Ok(SwiftNamedSite::Alias(site)) if self.cache.is_builtin_alias_site(&site) => {
+                Ok(Ok(SwiftTraced::Declared(site)))
+            }
             Ok(SwiftNamedSite::Alias(site)) => Ok(self
                 .opened_at(&site)?
                 .map(|(right, depth)| SwiftTraced::Opened(site, right, depth))),
@@ -883,6 +928,17 @@ fn swift_alias_source_of(site: &DeclarationSite, source: &str) -> Option<SwiftAl
         return None;
     }
     SwiftAliasSource::from_generated_interface(source, site.position())
+}
+
+/// 宣言の行が、右辺を綴らない [`SWIFT_BUILTIN_ALIAS_NAMES`] の `typealias` か
+/// （`public typealias AnyObject`）。
+fn is_builtin_alias_declaration(line: &str) -> bool {
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["public", keyword, name] => {
+            *keyword == SWIFT_ALIAS_KEYWORD && SWIFT_BUILTIN_ALIAS_NAMES.contains(name)
+        }
+        _ => false,
+    }
 }
 
 /// Swift の `typealias` を開けなかった・当てはめられなかったわけを、利用者に出す理由へ直す。

@@ -13,3 +13,7 @@ func aliasedProcess(on date: Date, value: WorkerProcess) {
 func processPipe(on date: Date, value: Pipe) {
     _ = value.fileHandleForReading
 }
+
+func retained(value: AnyObject) -> Int {
+    0
+}

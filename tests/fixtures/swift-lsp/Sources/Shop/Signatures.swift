@@ -114,6 +114,29 @@ func objected(value: AnyObject) -> Int {
     0
 }
 
+typealias SharedObject = AnyObject
+
+func sharedObject(value: SharedObject) -> Int {
+    0
+}
+
+/// 標準ライブラリと同じ名前を宣言し直した型。`Int` を指す。
+enum LocalObjects {
+    typealias AnyObject = Int
+}
+
+func localObject(value: LocalObjects.AnyObject) -> Int {
+    0
+}
+
+func ranged(value: NSRange) -> Int {
+    0
+}
+
+func quickLooked(value: PlaygroundQuickLook) -> Int {
+    0
+}
+
 typealias IntMetatype = Int.Type
 
 func aliasedMetatype(value: IntMetatype) -> Int {
@@ -125,6 +148,14 @@ func writtenMetatype(value: Int.Type) -> Int {
 }
 
 func classMetatype(value: AnyClass) -> Int {
+    0
+}
+
+func objectMetatype(value: AnyObject.Type) -> Int {
+    0
+}
+
+func objectProtocolMetatype(value: (any AnyObject).Type) -> Int {
     0
 }
 
