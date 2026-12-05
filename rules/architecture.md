@@ -374,7 +374,9 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 で利用者は書けず、標準ライブラリで直接それを指す名前は `AnyObject` だけ（Swift 6.4.2 のツールチェーンの
 `Swift.swiftinterface` で確認）。見分けるのは使用側の綴りではなく宣言の行で、生成インタフェースのファイルの先頭は数えない
 （利用者が宣言し直した `AnyObject` は当たらない）。`NSRange` = `_NSRange`・`PlaygroundQuickLook` = `_PlaygroundQuickLook` は
-右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。循環は宣言の場所で
+右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。
+**残る偽の断定**: `AnyObject` と `any AnyObject`・`Swift.AnyObject` は同じ型だが重ならない（`NotUnifiable`）。
+ほかのプロトコルの `P` と `any P`（#592）、型の `Swift.Int` と `Int`（#591）と同じ既存の欠陥で、`AnyObject` もそれらと同じ答えになる。循環は宣言の場所で
 `CyclicAlias`、32 段か展開した型が 4096 ノードを超えると `AliasExpansionLimit`（ノード数の上限は使用側で型引数を
 当てはめた結果にも当てる。`Couple<Couple<…>>` は段ごとに倍になる。使用位置の残りの深さを超える場合も同じ理由で返す。
 循環した宣言の使用位置には sourcekit-lsp 6.4.2 が答えないので、`CyclicAlias` はサーバが答えたときの防御）。開いた答えは

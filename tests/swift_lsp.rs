@@ -435,6 +435,21 @@ fn test_sourcekit_lsp_standard_library_any_object_is_compared_by_its_declaration
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_any_object_spelled_with_any_or_its_module_is_not_unified_yet() {
+    // 同じ型だが、`any P` と `P`（#592）・`Swift.Int` と `Int`（#591）は今も重ならない。
+    // `AnyObject` もほかの型と同じ答えになることを固定する。直したら Unifiable へ反転する
+    assert_eq!(
+        type_signature_match_of("objected", "existentialObject"),
+        TypeSignatureMatch::NotUnifiable
+    );
+    assert_eq!(
+        type_signature_match_of("objected", "qualifiedObject"),
+        TypeSignatureMatch::NotUnifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
 fn test_sourcekit_lsp_any_object_is_unifiable_across_documents() {
     // sourcekit-lsp は尋ねたドキュメントごとに生成インタフェースの置き場所を変える
     let first = signature_fixture("Signatures.swift", "objected");

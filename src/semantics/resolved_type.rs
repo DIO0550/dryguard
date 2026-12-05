@@ -505,11 +505,14 @@ impl SwiftGeneratedInterface {
         }
     }
 
+    /// その行の本文（改行を含まない）。行が無ければ `None`。
+    fn line_of(&self, position: SourcePosition) -> Option<&str> {
+        let start = *self.line_starts.get(position.line().to_index())?;
+        self.source[start..].lines().next()
+    }
+
     fn contains_declaration_position(&self, position: SourcePosition) -> bool {
-        let Some(&start) = self.line_starts.get(position.line().to_index()) else {
-            return false;
-        };
-        let Some(line) = self.source[start..].lines().next() else {
+        let Some(line) = self.line_of(position) else {
             return false;
         };
         let mut column = 0;
@@ -591,26 +594,26 @@ impl SwiftDeclarationCache {
     /// その場所が、標準ライブラリの生成インタフェースで右辺を綴らずに置かれた
     /// [`SWIFT_BUILTIN_ALIAS_NAMES`] の `typealias` の宣言か。
     ///
-    /// **宣言の行で見る。使用側の綴りでは見ない。** `Swift.AnyObject` と書いても、
-    /// `typealias MyObject = AnyObject` の右辺から辿っても、同じ宣言に着く。利用者が同じ名前を
-    /// 宣言し直した型（`Local.AnyObject`）は標準ライブラリの場所を指さないので当たらない。
+    /// **宣言の行で見る。使用側の綴りでは見ない。** `typealias MyObject = AnyObject` の右辺から
+    /// 辿っても同じ判定に入り、利用者が同じ名前を宣言し直した型（`Local.AnyObject`）は
+    /// 標準ライブラリの場所を指さないので当たらない。
     ///
     /// **生成インタフェースに限り、ファイルの先頭は数えない。** 宣言の代わりに先頭を返すことがあり
     /// （6.4.2）、ツールチェーンのインタフェースは右辺を綴るので、どちらも同じ宣言の証拠にならない。
+    /// 本文は生成インタフェースの共有領域から行だけを借りる（宣言のたびに複製しない）。
     fn is_builtin_alias_site(&mut self, site: &DeclarationSite) -> bool {
         let position = site.position();
         let at_start = position.line().to_index() == 0 && position.character() == 0;
-        let generated = swift_generated_interface_file_name_of(site.path()).is_some();
-        let candidate = is_swift_standard_library_site(site) && generated && !at_start;
-        if !candidate {
+        if !is_swift_standard_library_site(site) || at_start {
             return false;
         }
-        let Ok(source) = self.source_of(site.path()) else {
+        let path = site.path();
+        let Some(file_name) = swift_generated_interface_file_name_of(path) else {
             return false;
         };
-        source
-            .lines()
-            .nth(position.line().to_index())
+        self.generated_interfaces
+            .interface_of(path, file_name)
+            .and_then(|interface| interface.line_of(position))
             .is_some_and(is_builtin_alias_declaration)
     }
 
@@ -714,7 +717,8 @@ pub(crate) fn swift_traced_type_names_of(
 
 /// Swift の型名 1 つを辿った答え。
 enum SwiftTraced {
-    /// エイリアスでない型の宣言。
+    /// 宣言の場所で比べる型の宣言。エイリアスでない型か、右辺を綴らない標準ライブラリの
+    /// `typealias`（[`SWIFT_BUILTIN_ALIAS_NAMES`]）。
     Declared(DeclarationSite),
     /// 開いた `typealias` の宣言と、その右辺と、展開に使った段数（この宣言を含む）。
     Opened(DeclarationSite, SwiftOpenedType, usize),
@@ -2514,6 +2518,93 @@ done
     const SECOND_SWIFT_INTERFACE: &str =
         "sourcekit-lsp/GeneratedInterfaces/456/Framework.swiftinterface";
     const SWIFT_INTERFACE_SOURCE: &str = "import Swift\npublic struct Process {}\n";
+
+    const STANDARD_GENERATED_INTERFACE: &str =
+        "sourcekit-lsp/GeneratedInterfaces/123/Swift.Misc.swiftinterface";
+    const BUILTIN_ALIAS_SOURCE: &str = "import SwiftShims\npublic typealias AnyObject\n";
+    const ALIAS_PREFIX: &str = "public typealias ";
+
+    #[test]
+    fn test_swift_builtin_alias_site_is_the_any_object_line_of_a_generated_standard_library_interface()
+     {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-matched");
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_the_start_of_the_file() {
+        // sourcekit-lsp 6.4.2 は宣言の代わりにファイルの先頭を返すことがある
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-start");
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some("public typealias AnyObject\n"),
+            1,
+            "",
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_toolchain_interfaces() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-toolchain");
+        let site = fixture.site(
+            "toolchain/Swift.swiftmodule/x86_64-unknown-linux-gnu.swiftinterface",
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_modules_other_than_the_standard_library() {
+        // 利用者に書けない `Builtin` の右辺は、標準ライブラリだから言える
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-framework");
+        let site = fixture.site(
+            "sourcekit-lsp/GeneratedInterfaces/123/Foundation.swiftinterface",
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_unreadable_interfaces() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-unreadable");
+        let site = fixture.site(STANDARD_GENERATED_INTERFACE, None, 2, ALIAS_PREFIX);
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_aliases_with_a_right_side_or_other_names() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-lines");
+        let mut cache = SwiftDeclarationCache::default();
+        for (relative, source) in [
+            (
+                "sourcekit-lsp/GeneratedInterfaces/1/Swift.swiftinterface",
+                "import SwiftShims\npublic typealias AnyObject = Builtin.AnyObject\n",
+            ),
+            (
+                "sourcekit-lsp/GeneratedInterfaces/2/Swift.swiftinterface",
+                "import SwiftShims\npublic typealias PlaygroundQuickLook\n",
+            ),
+        ] {
+            let site = fixture.site(relative, Some(source), 2, ALIAS_PREFIX);
+            assert!(!cache.is_builtin_alias_site(&site), "{source}");
+        }
+    }
 
     #[test]
     fn test_swift_generated_interface_identifies_equal_contents_across_directories() {

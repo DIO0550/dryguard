@@ -114,6 +114,14 @@ func objected(value: AnyObject) -> Int {
     0
 }
 
+func existentialObject(value: any AnyObject) -> Int {
+    0
+}
+
+func qualifiedObject(value: Swift.AnyObject) -> Int {
+    0
+}
+
 typealias SharedObject = AnyObject
 
 func sharedObject(value: SharedObject) -> Int {
