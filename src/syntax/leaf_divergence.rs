@@ -2073,6 +2073,48 @@ mod tests {
     }
 
     #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_text_after_the_opening_delimiter_diverge() {
+        // 開く区切りの後ろに文字がある形は外さない。外すと 1 行目の残りが綴りから消える
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"a\n    q\n    \"\"\""),
+            &swift_function_returning("\"\"\"b\n    q\n    \"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"a\n    q\n    \"\"\" ↔ \"\"\"b\n    q\n    \"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_text_before_the_closing_delimiter_diverge() {
+        // 閉じる区切りの前に文字がある形は外さない。外すとその文字が字下げとして全行から消える
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    x\"\"\""),
+            &swift_function_returning("\"\"\"\n    y\"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n    x\"\"\" ↔ \"\"\"\n    y\"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_a_blank_line_of_other_whitespace_diverge() {
+        // 空白だけの行でも、閉じる区切りの空白の先頭部分でなければ外さない（空白の種類が違う）
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    a\n\t\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        a\n\t\n        \"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n    a\n\t\n    \"\"\" ↔ \"\"\"\n        a\n\t\n        \"\"\""]
+        );
+    }
+
+    #[test]
     fn test_leaves_of_java_text_blocks_differing_only_in_indentation_diverge() {
         // Java のテキストブロック（`string_literal`）は外す規則が Swift と違う。書かれたとおりに比べる
         let divergence = java_divergence(
