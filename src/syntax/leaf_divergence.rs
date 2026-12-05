@@ -140,7 +140,8 @@ enum Spelling {
     /// チャンクが束縛した名前。**一貫した付け替えは違いに数えない。**
     Bound(String),
     /// それ以外の葉（外を指す名前・リテラル・子を持たない構文ノード）。綴りで比べる。
-    /// 補間を持つ文字列は、補間の区間を綴り直したもの（[`literal_spelling_of`]）。
+    /// 補間を持つ文字列は、補間の区間を綴り直したもの（[`literal_spelling_of`]）。Swift の
+    /// 複数行の文字列は、さらに閉じる区切りの字下げを外したもの（[`swift_dedented_spelling_of`]）。
     Fixed(String),
 }
 
