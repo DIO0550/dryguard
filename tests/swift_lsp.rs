@@ -474,9 +474,10 @@ fn test_sourcekit_lsp_types_qualified_with_another_module_are_unifiable() {
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
 fn test_sourcekit_lsp_nested_types_qualified_with_the_module_keep_the_enclosing_type() {
-    // `Shop.Ledger.Entry` は `Ledger` の中の型。前の区切りを落とすのはファイル直下の宣言だけ
+    // `Shop.Ledger.Entry` と `Ledger.Entry` は同じ型だが、`Entry` は `Ledger` の中の宣言なので
+    // 前の区切りを落とさず、綴りの違いで重ならない（偽陰性）。直下と取り違えると Unifiable に反転する
     assert_eq!(
-        type_signature_match_of("qualifiedEntry", "ledgered"),
+        type_signature_match_of("qualifiedEntry", "entried"),
         TypeSignatureMatch::NotUnifiable
     );
 }

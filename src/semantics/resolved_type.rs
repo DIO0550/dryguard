@@ -680,8 +680,8 @@ impl SwiftDeclarationCache {
     /// 利用者のソースの `path` で、`position` がファイルの直下の型の宣言の名前か。
     ///
     /// **`.swiftinterface` は読まない。** 生成インタフェースでないインタフェース（ツールチェーンの
-    /// `Foundation.swiftmodule/...swiftinterface` など）は本体の無い関数を並べて木が壊れるので、
-    /// 直下と言わない（前の区切りを残す偽陰性側）。
+    /// `Foundation.swiftmodule/...swiftinterface` など）は、definition が型名をそこへ返す形を
+    /// 実測していない。確かめていない形で前の区切りを落とすと別の型を重ねうるので、直下と言わない。
     fn is_file_level_source_site(&mut self, path: &Path, position: SourcePosition) -> bool {
         let interface = path
             .extension()

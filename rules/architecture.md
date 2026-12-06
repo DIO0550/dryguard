@@ -384,7 +384,9 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 `Foundation.Date` の definition に再輸出元の `FoundationEssentials.swiftinterface` を返す）。直下かは、生成インタフェースなら
 字下げの無い行で名前の直前の語が `struct` / `class` / `enum` / `actor` / `protocol` か（`is_file_level_generated_declaration`）、
 利用者のソースなら壊れた場所の無い木で親が `source_file` か（`file_level_type_positions_of`）で見る。生成インタフェースでない
-`.swiftinterface`・壊れた木・許可リストに無い宣言・前の区切りに型引数がある形は落とさない（偽陰性側）。循環は宣言の場所で
+`.swiftinterface`・壊れた木・読めないファイル・許可リストに無い宣言・前の区切りに型引数がある形は落とさない。
+**残る偽の断定**: 落とさなかった形は綴りのまま比べて `NotUnifiable` になる。入れ子の型の `Holder.Inner` と `Inner` と
+同じ既存の欠陥で、直下かを確かめられなかった形を測れない側へ倒すのは #598 で扱う。循環は宣言の場所で
 `CyclicAlias`、32 段か展開した型が 4096 ノードを超えると `AliasExpansionLimit`（ノード数の上限は使用側で型引数を
 当てはめた結果にも当てる。`Couple<Couple<…>>` は段ごとに倍になる。使用位置の残りの深さを超える場合も同じ理由で返す。
 循環した宣言の使用位置には sourcekit-lsp 6.4.2 が答えないので、`CyclicAlias` はサーバが答えたときの防御）。開いた答えは

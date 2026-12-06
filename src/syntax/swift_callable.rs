@@ -1846,13 +1846,7 @@ impl<'source> SwiftSpelling<'source> {
         path: &[(String, Vec<SwiftType>)],
     ) -> Option<SwiftType> {
         let (last, arguments) = path.last()?;
-        let qualified = match path.len() {
-            1 => true,
-            2 => path.first().is_some_and(|(module, module_arguments)| {
-                module == STANDARD_LIBRARY_MODULE && module_arguments.is_empty()
-            }),
-            _ => false,
-        };
+        let qualified = path.len() == 1 || is_standard_module_qualified(path);
         let sugar = qualified && STANDARD_SUGAR_NAMES.contains(&last.as_str());
         let standard = matches!(
             resolution,
@@ -1972,6 +1966,10 @@ impl<'source> SwiftSpelling<'source> {
 /// `FoundationEssentials` にある（sourcekit-lsp 6.4.2 で実測）。前の区切りに型引数があれば
 /// モジュールではないので残す。
 ///
+/// **直下かを確かめられなかった形も残す**（壊れた木・読めないファイル・生成インタフェースでない
+/// `.swiftinterface`）。綴りのまま比べるので `NotUnifiable` を返す — 入れ子の型の綴りの違いと
+/// 同じく、確かめていない答えを確かめた形で出す既存の欠陥として残る。
+///
 /// **標準ライブラリへ辿れた `Swift.X` も落とす。** ツールチェーンのインタフェースの宣言は
 /// 直下かを確かめないので、`file_level` とは別に残す。利用者が `Swift` という型を宣言して
 /// その中の型を書いた形は、標準ライブラリを指さないので区切りを残す。
@@ -1989,17 +1987,22 @@ fn without_module_qualifier(
     };
     let qualified_by_modules =
         !front.is_empty() && front.iter().all(|(_, arguments)| arguments.is_empty());
-    let standard_qualified = match path.as_slice() {
-        [(module, module_arguments), _] => {
-            module == STANDARD_LIBRARY_MODULE && module_arguments.is_empty()
-        }
-        _ => false,
-    };
-    let module_qualified = (file_level && qualified_by_modules) || (standard && standard_qualified);
+    let module_qualified =
+        (file_level && qualified_by_modules) || (standard && is_standard_module_qualified(&path));
     if !module_qualified {
         return path;
     }
     path.into_iter().next_back().into_iter().collect()
+}
+
+/// 名前のパスが `Swift.X` の 2 区切りで、`Swift` に型引数が無いか。
+fn is_standard_module_qualified(path: &[(String, Vec<SwiftType>)]) -> bool {
+    match path {
+        [(module, module_arguments), _] => {
+            module == STANDARD_LIBRARY_MODULE && module_arguments.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// 名前のパスの末尾の名前を、宣言の場所の綴りに置き換える。前の区切りは
@@ -3153,6 +3156,60 @@ mod tests {
             "public func Date() {",
             12
         ));
+    }
+
+    #[test]
+    fn test_generated_declaration_is_file_level_for_a_class_with_an_open_modifier() {
+        // `Foundation.swiftinterface` の `Process`（sourcekit-lsp 6.4.2）
+        assert!(is_file_level_generated_declaration(
+            "open class Process : NSObject, @unchecked Sendable {",
+            11
+        ));
+    }
+
+    #[test]
+    fn test_generated_declaration_is_not_file_level_before_the_name_or_inside_a_body() {
+        // 名前の直前の空白は名前の位置ではない
+        assert!(!is_file_level_generated_declaration(
+            "public struct Date {",
+            13
+        ));
+        // 本体の `{` より後ろの宣言は、同じ行でも型の中
+        assert!(!is_file_level_generated_declaration(
+            "public struct A { public struct B {}",
+            32
+        ));
+    }
+
+    #[test]
+    fn test_file_level_type_positions_include_classes_enums_and_actors() {
+        let source = "class Account {}\nenum Kind {}\nactor Teller {}\n";
+        let at = |row: usize, preceding: &str| {
+            SourcePosition::from_preceding_text(
+                crate::line_number::LineNumber::new(row).expect("正の行番号"),
+                preceding,
+            )
+        };
+
+        assert_eq!(
+            file_level_type_positions_of(source),
+            HashSet::from([at(1, "class "), at(2, "enum "), at(3, "actor ")])
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_drops_the_module_of_a_generic_file_level_declaration() {
+        let boxed = file_level_at("Box@shop");
+        let table = [
+            ("Box", boxed.clone()),
+            ("Shop.Box", boxed),
+            ("Int", standard_at("Int@standard")),
+        ];
+
+        assert_eq!(
+            resolved_callable_of("func f(x: Shop.Box<Int>)", &table),
+            resolved_callable_of("func f(x: Box<Int>)", &table)
+        );
     }
 
     #[test]

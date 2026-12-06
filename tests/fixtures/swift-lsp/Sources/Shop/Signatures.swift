@@ -209,3 +209,7 @@ func qualifiedLedger(value: Shop.Ledger) -> Int {
 func qualifiedEntry(value: Shop.Ledger.Entry) -> Int {
     0
 }
+
+func entried(value: Ledger.Entry) -> Int {
+    0
+}
