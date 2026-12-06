@@ -376,7 +376,16 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 （利用者が宣言し直した `AnyObject` は当たらない）。`NSRange` = `_NSRange`・`PlaygroundQuickLook` = `_PlaygroundQuickLook` は
 右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。
 `AnyObject` と `any AnyObject` は、ほかのプロトコルの `P` と `any P` と同じく重なる（下の「Swift の `any` は…」）。
-`Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。循環は宣言の場所で
+`Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。
+**標準ライブラリ以外のモジュールで修飾した型名（`Foundation.Date` / `Shop.Ledger`）は、末尾がファイルの直下の型の宣言へ
+辿れたときだけ前の区切りを落とす**（`syntax::swift_callable` の `without_module_qualifier`）。型のメンバーとして解決した名前の宣言は
+型の中にあるので、直下へ辿れたなら前の区切りはモジュールに限られる。モジュール名とは照合しない（sourcekit-lsp 6.4.2 は
+`Foundation.Date` の definition に再輸出元の `FoundationEssentials.swiftinterface` を返す）。直下かは、生成インタフェースなら
+字下げの無い行で名前の直前の語が `struct` / `class` / `enum` / `actor` / `protocol` か（`is_file_level_generated_declaration`）、
+利用者のソースなら壊れた場所の無い木で親が `source_file` か（`file_level_type_positions_of`）で見る。生成インタフェースでない
+`.swiftinterface`・壊れた木・読めないファイル・許可リストに無い宣言・前の区切りに型引数がある形は落とさない。
+**残る偽の断定**: 落とさなかった形は綴りのまま比べて `NotUnifiable` になる。入れ子の型の `Holder.Inner` と `Inner` と
+同じ既存の欠陥で、直下かを確かめられなかった形を測れない側へ倒すのは #598 で扱う。循環は宣言の場所で
 `CyclicAlias`、32 段か展開した型が 4096 ノードを超えると `AliasExpansionLimit`（ノード数の上限は使用側で型引数を
 当てはめた結果にも当てる。`Couple<Couple<…>>` は段ごとに倍になる。使用位置の残りの深さを超える場合も同じ理由で返す。
 循環した宣言の使用位置には sourcekit-lsp 6.4.2 が答えないので、`CyclicAlias` はサーバが答えたときの防御）。開いた答えは
@@ -604,6 +613,7 @@ pr-155 と同じ形だと自己申告している）。
 | チャンクごとに短縮形の投影の supertrait の閉包を definition で辿る | 実装している trait と関連型の宣言の組をキーに、`RustDeclarationCache` で共有する |
 | チャンクごとに Swift の `typealias` の右辺の型名を宣言側から辿り直す | `SwiftDeclarationCache` をセッションごとに 1 つ作り、宣言の場所をキーに開いた答えを共有する |
 | チャンクごとに Swift の型名（メンバーを直接囲む型の名前を含む）の definition / hover を尋ね直す | 同じ `SwiftDeclarationCache` で、使用位置（パス・位置・綴り）をキーに答えを共有する |
+| 宣言へ辿るたびに利用者のソースを構文解析し、ファイルの直下の宣言かを確かめ直す | 同じ `SwiftDeclarationCache` で、ファイルごとに 1 回だけ解析し、直下の宣言の名前の位置をパスをキーに共有する |
 
 **Why**: LSP への問い合わせは同期的な往復を伴うプロセス外呼び出しで、
 `project marker` 探索も印が無い木では毎回ファイルシステムの根まで辿る。

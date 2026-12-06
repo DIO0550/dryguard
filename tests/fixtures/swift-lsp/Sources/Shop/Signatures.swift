@@ -200,3 +200,32 @@ func explicitNestedMetatype(value: (any MetatypeProtocol.Type).Type) -> Int {
 func firstProcess(on date: Date, value: Process) {
     _ = value.isRunning
 }
+
+func dated(on date: Date) -> Int {
+    0
+}
+
+/// `Date` の宣言は FoundationEssentials の生成インタフェースにあり、`Foundation` は再輸出したモジュール。
+func qualifiedDate(on date: Foundation.Date) -> Int {
+    0
+}
+
+struct Ledger {
+    struct Entry {}
+}
+
+func ledgered(value: Ledger) -> Int {
+    0
+}
+
+func qualifiedLedger(value: Shop.Ledger) -> Int {
+    0
+}
+
+func qualifiedEntry(value: Shop.Ledger.Entry) -> Int {
+    0
+}
+
+func entried(value: Ledger.Entry) -> Int {
+    0
+}

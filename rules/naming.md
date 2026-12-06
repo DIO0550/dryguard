@@ -58,7 +58,7 @@ if structurally_similar && domains_differ { ... }
 | `codebase` | スキャンの対象になるディレクトリツリー。`scan` が受け取る根の下 |
 | `grammar` | ソースを読むのに使う tree-sitter の文法。拡張子で決まる（`.ts` / `.tsx` / `.mts` / `.cts` / `.rs` / `.java` / `.swift`） |
 | `chunk` | 比較の単位。関数・メソッド・impl ブロック |
-| `declared type identity` | Rust・Swift の具体的な型を、宣言のファイルと UTF-16 の位置で識別する比較用の綴り。局所名と独立し、Rust・Swift の識別子や正規化した型変数とは衝突しない。Swift の標準ライブラリのインタフェースはファイル名と位置で持つ。それ以外の sourcekit-lsp の生成インタフェースはファイル名と内容の一致を確認できた場合に一時ディレクトリを外し、宣言位置で比べる（`rules/architecture.md`）。Swift のパスで書いた型名（`IntBag.Element`）は末尾だけを置き換え、前の区切りは綴りのまま残す（末尾がプロトコルの `associatedtype` を指すと、別の型の 2 つが同じ場所になる）。ただし標準ライブラリの宣言へ辿れた `Swift.X` はモジュールの区切りを落とし、`X` と重ねる（`syntax::swift_callable` の `without_standard_module`） |
+| `declared type identity` | Rust・Swift の具体的な型を、宣言のファイルと UTF-16 の位置で識別する比較用の綴り。局所名と独立し、Rust・Swift の識別子や正規化した型変数とは衝突しない。Swift の標準ライブラリのインタフェースはファイル名と位置で持つ。それ以外の sourcekit-lsp の生成インタフェースはファイル名と内容の一致を確認できた場合に一時ディレクトリを外し、宣言位置で比べる（`rules/architecture.md`）。Swift のパスで書いた型名（`IntBag.Element`）は末尾だけを置き換え、前の区切りは綴りのまま残す（末尾がプロトコルの `associatedtype` を指すと、別の型の 2 つが同じ場所になる）。ただし末尾が**ファイルの直下の型の宣言**へ辿れたとき（`Foundation.Date` / `Shop.Ledger`）は、前の区切りがモジュールに限られるので落とし、`X` と重ねる。モジュール名とは照合しない（`Foundation.Date` の宣言は再輸出元の `FoundationEssentials` にある）。標準ライブラリの宣言へ辿れた `Swift.X` も落とす（`syntax::swift_callable` の `without_module_qualifier`） |
 | `array length` | Rust の配列型の要素数。宣言側で評価した整数で比較し、定数名や未評価の式の綴りは比較に使わない |
 | `array length correspondence` | ソースと hover の配列長の出現番号を持つ型構造が一致した組。出現の個数だけでは対応したと扱わない |
 | `generic alias` | 型パラメータ（Rust では既定値も）と右辺を持ち、使用側の型引数を当てはめて展開する型エイリアス。Rust は `RustGenericAlias`、Swift はジェネリックな `typealias`（`SwiftOpenedType` が右辺を型パラメータの宣言の順の番号で持つ）。Swift は境界を使用側の要求として推論し、hover の綴りに出るかは未実測なので、境界を持つ宣言に型変数を当てる形は開かない |
