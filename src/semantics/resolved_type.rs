@@ -206,7 +206,8 @@ pub enum UnopenedReason {
     ///
     /// **Swift で開くのは、利用者のソースと sourcekit-lsp の生成インタフェースの最上位にある
     /// `typealias` だけ。** ツールチェーンの `.swiftinterface` の宣言・生成インタフェースの字下げされた
-    /// 宣言・右辺を綴らない宣言（`public typealias AnyObject`）・
+    /// 宣言・右辺を綴らない宣言（`public typealias NSRange`。標準ライブラリの `AnyObject` は
+    /// 宣言の場所で比べる）・
     /// 型変数を持ちうる宣言の中の宣言・`where` 節を持つ宣言と、ジェネリックな宣言に型引数を
     /// 当てはめられない使い方（数の不一致・境界を持つ宣言に型変数を当てる・具体的な型の関連型）は
     /// ここに来る（`swift_traced_type_names_of` / `syntax::swift_callable` の `SwiftAliasFailure`）。
@@ -416,6 +417,18 @@ const SWIFT_INTERFACE_EXTENSION: &str = "swiftinterface";
 /// （`/tmp/sourcekit-lsp/GeneratedInterfaces/<ハッシュ>/Foundation.swiftinterface`。6.4.2 で実測）。
 const SWIFT_GENERATED_INTERFACES_DIRECTORY: &str = "GeneratedInterfaces";
 
+/// 標準ライブラリの生成インタフェースが右辺を綴らずに置く `typealias` のうち、
+/// **宣言の場所で比べてよい**もの。
+///
+/// 右辺が `Builtin` の型で、利用者は `-parse-stdlib` 無しにその型を書けない。標準ライブラリで
+/// `Builtin::AnyObject` を直接指す名前は `AnyObject` だけ（Swift 6.4.2 のツールチェーンの
+/// `Swift.swiftinterface`）なので、同じ型が別の宣言の場所を持たない。
+///
+/// **Why not（右辺を綴らない宣言をすべて宣言の場所で比べる）**: `NSRange` = `_NSRange`・
+/// `PlaygroundQuickLook` = `_PlaygroundQuickLook` は右辺の型を利用者が直接書けるので、
+/// 同じ型を重ならないと答える。一覧に無い宣言は `UnopenableAlias` のまま測れない側に倒れる。
+const SWIFT_BUILTIN_ALIAS_NAMES: [&str; 1] = ["AnyObject"];
+
 /// 標準ライブラリのモジュールの名前。インタフェースのファイル名・`.swiftmodule` の名前になる。
 const SWIFT_STANDARD_LIBRARY_MODULE: &str = "Swift";
 
@@ -492,11 +505,14 @@ impl SwiftGeneratedInterface {
         }
     }
 
+    /// その行の本文（改行を含まない）。行が無ければ `None`。
+    fn line_of(&self, position: SourcePosition) -> Option<&str> {
+        let start = *self.line_starts.get(position.line().to_index())?;
+        self.source[start..].lines().next()
+    }
+
     fn contains_declaration_position(&self, position: SourcePosition) -> bool {
-        let Some(&start) = self.line_starts.get(position.line().to_index()) else {
-            return false;
-        };
-        let Some(line) = self.source[start..].lines().next() else {
+        let Some(line) = self.line_of(position) else {
             return false;
         };
         let mut column = 0;
@@ -575,6 +591,35 @@ impl SwiftDeclarationCache {
             .clone()
     }
 
+    /// その場所が、標準ライブラリの生成インタフェースで右辺を綴らずに置かれた
+    /// [`SWIFT_BUILTIN_ALIAS_NAMES`] の `typealias` の宣言か。
+    ///
+    /// **宣言の行で見る。使用側の綴りでは見ない。** `typealias MyObject = AnyObject` の右辺から
+    /// 辿っても同じ判定に入り、利用者が同じ名前を宣言し直した型（`Local.AnyObject`）は
+    /// 標準ライブラリの場所を指さないので当たらない。
+    ///
+    /// **生成インタフェースに限り、ファイルの先頭は数えない。** 宣言の代わりに先頭を返すことがあり
+    /// （6.4.2）、ツールチェーンのインタフェースは右辺を綴るので、どちらも同じ宣言の証拠にならない。
+    /// 本文は生成インタフェースの共有領域から行だけを借りる（宣言のたびに複製しない）。
+    fn is_builtin_alias_site(&mut self, site: &DeclarationSite) -> bool {
+        let position = site.position();
+        let at_start = position.line().to_index() == 0 && position.character() == 0;
+        let standard_declaration = is_swift_standard_library_site(site) && !at_start;
+        if !standard_declaration {
+            return false;
+        }
+        let path = site.path();
+        let Some(file_name) = swift_generated_interface_file_name_of(path) else {
+            return false;
+        };
+        // 行の外の列は宣言の位置にしない。同じ行を別の列で指した 2 つが別の識別子になる
+        self.generated_interfaces
+            .interface_of(path, file_name)
+            .filter(|interface| interface.contains_declaration_position(position))
+            .and_then(|interface| interface.line_of(position))
+            .is_some_and(is_builtin_alias_declaration)
+    }
+
     /// その宣言の場所を Swift の型シグネチャで比較する答えにする。
     ///
     /// sourcekit-lsp は尋ねたドキュメントごとに生成先を変える。標準ライブラリは従来どおり
@@ -627,6 +672,9 @@ impl SwiftDeclarationCache {
 /// 確かめた」答えになる（`rules/architecture.md`「どこまでを「取れなかった」に数えるか」）。
 /// 開いた名前は宣言の場所の一覧にも残す（辿った記録があることを答えるため）。
 ///
+/// **右辺を綴らない標準ライブラリの `AnyObject` は開かずに宣言の場所で比べる**
+/// （[`SWIFT_BUILTIN_ALIAS_NAMES`]）。右辺の `Builtin` の型は利用者には書けない。
+///
 /// **標準ライブラリの省略形の名前は、エイリアスかを見る前に通す。** `Void` は標準ライブラリの
 /// `typealias Void = ()` で、省略形として開いた形と右辺を開いた形は同じ `()` になる。先に通せば
 /// `-> Void` のたびに hover と生成インタフェースの読み込みを往復せずに済む。省略形を開くのは
@@ -672,7 +720,8 @@ pub(crate) fn swift_traced_type_names_of(
 
 /// Swift の型名 1 つを辿った答え。
 enum SwiftTraced {
-    /// エイリアスでない型の宣言。
+    /// 宣言の場所で比べる型の宣言。エイリアスでない型か、右辺を綴らない標準ライブラリの
+    /// `typealias`（[`SWIFT_BUILTIN_ALIAS_NAMES`]）。
     Declared(DeclarationSite),
     /// 開いた `typealias` の宣言と、その右辺と、展開に使った段数（この宣言を含む）。
     Opened(DeclarationSite, SwiftOpenedType, usize),
@@ -704,6 +753,9 @@ impl SwiftAliasOpener<'_> {
     ) -> Result<Result<SwiftTraced, UnopenedReason>, ClientError> {
         match self.named_site_at(document, reference)? {
             Ok(SwiftNamedSite::Declared(site)) => Ok(Ok(SwiftTraced::Declared(site))),
+            Ok(SwiftNamedSite::Alias(site)) if self.cache.is_builtin_alias_site(&site) => {
+                Ok(Ok(SwiftTraced::Declared(site)))
+            }
             Ok(SwiftNamedSite::Alias(site)) => Ok(self
                 .opened_at(&site)?
                 .map(|(right, depth)| SwiftTraced::Opened(site, right, depth))),
@@ -883,6 +935,17 @@ fn swift_alias_source_of(site: &DeclarationSite, source: &str) -> Option<SwiftAl
         return None;
     }
     SwiftAliasSource::from_generated_interface(source, site.position())
+}
+
+/// 宣言の行が、右辺を綴らない [`SWIFT_BUILTIN_ALIAS_NAMES`] の `typealias` か
+/// （`public typealias AnyObject`）。
+fn is_builtin_alias_declaration(line: &str) -> bool {
+    match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+        ["public", keyword, name] => {
+            *keyword == SWIFT_ALIAS_KEYWORD && SWIFT_BUILTIN_ALIAS_NAMES.contains(name)
+        }
+        _ => false,
+    }
 }
 
 /// Swift の `typealias` を開けなかった・当てはめられなかったわけを、利用者に出す理由へ直す。
@@ -2458,6 +2521,107 @@ done
     const SECOND_SWIFT_INTERFACE: &str =
         "sourcekit-lsp/GeneratedInterfaces/456/Framework.swiftinterface";
     const SWIFT_INTERFACE_SOURCE: &str = "import Swift\npublic struct Process {}\n";
+
+    const STANDARD_GENERATED_INTERFACE: &str =
+        "sourcekit-lsp/GeneratedInterfaces/123/Swift.Misc.swiftinterface";
+    const BUILTIN_ALIAS_SOURCE: &str = "import SwiftShims\npublic typealias AnyObject\n";
+    const ALIAS_PREFIX: &str = "public typealias ";
+
+    #[test]
+    fn test_swift_builtin_alias_site_is_the_any_object_line_of_a_generated_standard_library_interface()
+     {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-matched");
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_the_start_of_the_file() {
+        // sourcekit-lsp 6.4.2 は宣言の代わりにファイルの先頭を返すことがある
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-start");
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some("public typealias AnyObject\n"),
+            1,
+            "",
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_toolchain_interfaces() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-toolchain");
+        let site = fixture.site(
+            "toolchain/Swift.swiftmodule/x86_64-unknown-linux-gnu.swiftinterface",
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_modules_other_than_the_standard_library() {
+        // 利用者に書けない `Builtin` の右辺は、標準ライブラリだから言える
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-framework");
+        let site = fixture.site(
+            "sourcekit-lsp/GeneratedInterfaces/123/Foundation.swiftinterface",
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            ALIAS_PREFIX,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_columns_outside_the_line() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-column");
+        let beyond_the_line = format!("{ALIAS_PREFIX}AnyObject{}", " ".repeat(80));
+        let site = fixture.site(
+            STANDARD_GENERATED_INTERFACE,
+            Some(BUILTIN_ALIAS_SOURCE),
+            2,
+            &beyond_the_line,
+        );
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_unreadable_interfaces() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-unreadable");
+        let site = fixture.site(STANDARD_GENERATED_INTERFACE, None, 2, ALIAS_PREFIX);
+
+        assert!(!SwiftDeclarationCache::default().is_builtin_alias_site(&site));
+    }
+
+    #[test]
+    fn test_swift_builtin_alias_site_excludes_aliases_with_a_right_side_or_other_names() {
+        let fixture = SwiftInterfaceFixtures::new("swift-builtin-alias-lines");
+        let mut cache = SwiftDeclarationCache::default();
+        for (relative, source) in [
+            (
+                "sourcekit-lsp/GeneratedInterfaces/1/Swift.swiftinterface",
+                "import SwiftShims\npublic typealias AnyObject = Builtin.AnyObject\n",
+            ),
+            (
+                "sourcekit-lsp/GeneratedInterfaces/2/Swift.swiftinterface",
+                "import SwiftShims\npublic typealias PlaygroundQuickLook\n",
+            ),
+        ] {
+            let site = fixture.site(relative, Some(source), 2, ALIAS_PREFIX);
+            assert!(!cache.is_builtin_alias_site(&site), "{source}");
+        }
+    }
 
     #[test]
     fn test_swift_generated_interface_identifies_equal_contents_across_directories() {

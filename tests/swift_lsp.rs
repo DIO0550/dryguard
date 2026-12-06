@@ -419,11 +419,84 @@ fn test_sourcekit_lsp_standard_library_composition_typealias_and_its_right_side_
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
-fn test_sourcekit_lsp_generated_interface_typealias_without_a_right_side_is_not_opened() {
+fn test_sourcekit_lsp_standard_library_any_object_is_compared_by_its_declaration_site() {
     // `AnyObject` は標準ライブラリの生成インタフェースに `public typealias AnyObject` と
-    // 右辺を綴らずに置かれる。開く先が無いので、宣言の場所のまま比べない
+    // 右辺（`Builtin::AnyObject`）を綴らずに置かれる。利用者は右辺を書けないので、宣言の場所で比べる
     assert_eq!(
         type_signature_match_of("objected", "doubled"),
+        TypeSignatureMatch::NotUnifiable
+    );
+    // 右辺に `AnyObject` を書いたエイリアスも、同じ宣言に着く
+    assert_eq!(
+        type_signature_match_of("objected", "sharedObject"),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_any_object_spelled_with_any_is_not_unified_yet() {
+    // 同じ型だが、`any P` と `P` は今も重ならない（#592）。`AnyObject` もほかのプロトコルと
+    // 同じ答えになることを固定する。直したら Unifiable へ反転する
+    assert_eq!(
+        type_signature_match_of("objected", "existentialObject"),
+        TypeSignatureMatch::NotUnifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_standard_library_types_qualified_with_the_module_are_unifiable() {
+    assert_eq!(
+        type_signature_match_of("objected", "qualifiedObject"),
+        TypeSignatureMatch::Unifiable
+    );
+    assert_eq!(
+        type_signature_match_of("qualifiedInt", "doubled"),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_any_object_is_unifiable_across_documents() {
+    // sourcekit-lsp は尋ねたドキュメントごとに生成インタフェースの置き場所を変える
+    let first = signature_fixture("Signatures.swift", "objected");
+    let second = signature_fixture("BinaryTypes.swift", "retained");
+    assert_eq!(
+        measured_type_signature_match_of(&first, &second),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_redeclared_any_object_is_opened_to_its_own_right_side() {
+    // `LocalObjects.AnyObject` は `Int` の別名。名前だけで標準ライブラリの `AnyObject` と見なさない
+    assert_eq!(
+        type_signature_match_of("localObject", "doubled"),
+        TypeSignatureMatch::Unifiable
+    );
+    assert_eq!(
+        type_signature_match_of("localObject", "objected"),
+        TypeSignatureMatch::NotUnifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_generated_interface_typealias_hiding_a_nameable_type_is_not_opened() {
+    // `NSRange` も右辺を綴らずに置かれるが、右辺の `_NSRange` は利用者が直接書ける。
+    // 宣言の場所で比べると、同じ型の 2 つを重ならないと答える
+    assert_eq!(
+        type_signature_match_of("ranged", "doubled"),
+        TypeSignatureMatch::UnopenedTypeName {
+            reason: UnopenedReason::UnopenableAlias
+        }
+    );
+    // 標準ライブラリの中でも同じ。`PlaygroundQuickLook` の右辺は `_PlaygroundQuickLook`
+    assert_eq!(
+        type_signature_match_of("quickLooked", "doubled"),
         TypeSignatureMatch::UnopenedTypeName {
             reason: UnopenedReason::UnopenableAlias
         }
@@ -454,13 +527,16 @@ fn test_sourcekit_lsp_nested_protocol_metatypes_distinguish_the_scope_of_any() {
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
-fn test_sourcekit_lsp_any_class_is_unmeasurable_when_any_object_cannot_be_opened() {
+fn test_sourcekit_lsp_any_class_matches_the_metatype_of_any_object() {
     // AnyClass の右辺 `any AnyObject.Type` は、基底型の AnyObject まで辿る。
     assert_eq!(
-        type_signature_match_of("classMetatype", "writtenMetatype"),
-        TypeSignatureMatch::UnopenedTypeName {
-            reason: UnopenedReason::UnopenableAlias
-        }
+        type_signature_match_of("classMetatype", "objectMetatype"),
+        TypeSignatureMatch::Unifiable
+    );
+    // 対照: `(any AnyObject).Type` は `AnyObject.Protocol` で、別の型
+    assert_eq!(
+        type_signature_match_of("classMetatype", "objectProtocolMetatype"),
+        TypeSignatureMatch::NotUnifiable
     );
 }
 

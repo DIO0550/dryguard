@@ -367,8 +367,17 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 `where` 節を持つ宣言は tree-sitter-swift が宣言の外に置くので読まない（コメントを飛ばした最初の兄弟が ERROR か `where` の語かで見る。
 改行を挟むと `where` が名前として読まれ、直後の兄弟だけでは見落とす）。
 それ以外・ツールチェーンの `.swiftinterface` の宣言・右辺を綴らない宣言（生成インタフェースの
-`public typealias AnyObject`）・右辺に `Self` や属性がある宣言は `UnopenableAlias` で「測れない」にする
-（宣言の場所のまま比べると、`Amount` と `Int` が重ならないと確かめた答えになる）。循環は宣言の場所で
+`public typealias NSRange` / `PlaygroundQuickLook`）・右辺に `Self` や属性がある宣言は `UnopenableAlias` で「測れない」にする
+（宣言の場所のまま比べると、`Amount` と `Int` が重ならないと確かめた答えになる）。**右辺を綴らない宣言のうち、
+標準ライブラリの生成インタフェースの `public typealias AnyObject` だけは宣言の場所で比べる**
+（`resolved_type` の `SWIFT_BUILTIN_ALIAS_NAMES`。許可リストで、漏れは「測れない」側に倒れる）。右辺は `Builtin::AnyObject`
+で利用者は書けず、標準ライブラリで直接それを指す名前は `AnyObject` だけ（Swift 6.4.2 のツールチェーンの
+`Swift.swiftinterface` で確認）。見分けるのは使用側の綴りではなく宣言の行で、生成インタフェースのファイルの先頭は数えない
+（利用者が宣言し直した `AnyObject` は当たらない）。`NSRange` = `_NSRange`・`PlaygroundQuickLook` = `_PlaygroundQuickLook` は
+右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。
+**残る偽の断定**: `AnyObject` と `any AnyObject` は同じ型だが重ならない（`NotUnifiable`）。ほかのプロトコルの
+`P` と `any P` と同じ既存の欠陥（#592）。型引数の `any` は外せない（`MetatypeOf<any P>` は `(any P).Type`）ので、読む時点では落とさない。
+`Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。循環は宣言の場所で
 `CyclicAlias`、32 段か展開した型が 4096 ノードを超えると `AliasExpansionLimit`（ノード数の上限は使用側で型引数を
 当てはめた結果にも当てる。`Couple<Couple<…>>` は段ごとに倍になる。使用位置の残りの深さを超える場合も同じ理由で返す。
 循環した宣言の使用位置には sourcekit-lsp 6.4.2 が答えないので、`CyclicAlias` はサーバが答えたときの防御）。開いた答えは
