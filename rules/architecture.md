@@ -398,7 +398,12 @@ definition を向ける。ツリー上の `user_type`・`metatype`・`bracket_qu
 外側のメタタイプの基底に直接書いた `any` は透過的な括弧を越えて保持する。`(any P.Type).Type` は `P.Type.Protocol` と重なり、
 `P.Type.Type` とは別の型になる（Swift 6.4.2 の `ObjectIdentifier` で確認）。
 バッククォート付きの ``Outer.`Type` `` は型名として辿る。
-エイリアスの右辺も同じ規則で読む。
+エイリアスの右辺も同じ規則で読む。固定長配列の長さや値の型引数など、比較に残せない情報を含む型は測れないとする。
+型を読むときは深さを 64 層までに制限し、括弧とメタタイプ・Optional の接尾辞の層を組み立てる前に確保する。
+`.Protocol` は existential 型を包む可能性があるので 2 層を確保する。型エイリアスも、展開結果を組み立てる前に使用位置に残る深さに
+収まるかを確認する。
+Swift の definition が空の場合は `NoSwiftDefinitionSite` とし、テキストでは sourcekit-lsp の応答を説明する。
+Swift の JSON では空の definition を `no-definition-site` で表す。
 
 **Swift の `any` は、メタタイプの基底の直下にあるものだけを比較に残す。** `any X` は `X` がプロトコル（とその合成）の
 ときしか書けず、そのプロトコルを `any` 無しで書いた `X` は、メタタイプの基底の直下以外では同じ existential を指す。
@@ -406,13 +411,6 @@ definition を向ける。ツリー上の `user_type`・`metatype`・`bracket_qu
 **エイリアスの当てはめと囲む型の読み取りを終えた後**（`SwiftType::without_plain_any`）で、読む時点では外さない —
 型引数の `any` は当てはめでメタタイプの基底になりうる（`MetatypeOf<any P>` は `(any P).Type`）。エイリアスの右辺（`SwiftOpenedType`）も
 `any` を持ったままキャッシュする。`some P` は別の型なので残す。
-
-固定長配列の長さや値の型引数など、比較に残せない情報を含む型は測れないとする。
-型を読むときは深さを 64 層までに制限し、括弧とメタタイプ・Optional の接尾辞の層を組み立てる前に確保する。
-`.Protocol` は existential 型を包む可能性があるので 2 層を確保する。型エイリアスも、展開結果を組み立てる前に使用位置に残る深さに
-収まるかを確認する。
-Swift の definition が空の場合は `NoSwiftDefinitionSite` とし、テキストでは sourcekit-lsp の応答を説明する。
-Swift の JSON では空の definition を `no-definition-site` で表す。
 
 **Java の型名は definition で辿り、宣言の場所でそのまま比べる。** jdtls 1.63.0 の typeDefinition は
 結果を持たない応答を返すので definition を尋ねる（`semantics::resolved_type` の

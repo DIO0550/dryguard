@@ -2281,11 +2281,11 @@ mod tests {
 
         assert_eq!(
             resolved_callable_of(
-                "func f(a: [any P], b: (any P)?, c: (any P) -> Void, d: Box<any P>, e: [String: any P])",
+                "func f(a: [any P], b: (any P)?, c: (any P) -> any P, d: Box<any P>, e: [String: any P], g: (x: any P, y: Int)) -> (any P)!",
                 &table
             ),
             resolved_callable_of(
-                "func f(a: [P], b: P?, c: (P) -> Void, d: Box<P>, e: [String: P])",
+                "func f(a: [P], b: P?, c: (P) -> P, d: Box<P>, e: [String: P], g: (x: P, y: Int)) -> P!",
                 &table
             )
         );
@@ -2336,8 +2336,15 @@ mod tests {
             ("P", declared_at("P@declared")),
         ];
 
+        let indirect = resolved_callable_of("func f(value: MetatypeOf<any P>)", &table);
+
+        assert_eq!(indirect.alias_failure(), None);
+        assert_eq!(
+            indirect,
+            resolved_callable_of("func f(value: P.Protocol)", &table)
+        );
         assert_ne!(
-            resolved_callable_of("func f(value: MetatypeOf<any P>)", &table),
+            indirect,
             resolved_callable_of("func f(value: P.Type)", &table)
         );
     }
@@ -2368,16 +2375,23 @@ mod tests {
             ("P", declared_at("P@declared")),
             ("Array", standard_at("Array@standard")),
         ];
-        let method = |enclosing: &str| {
+        let member = |spelling: &str, enclosing: &str| {
             SwiftCallable::from_spelling(
-                "init()",
+                spelling,
                 &resolving(&table),
                 Some(&SwiftEnclosingType::new(enclosing)),
             )
             .expect("読める綴り")
         };
 
-        assert_eq!(method("Array<any P>"), method("Array<P>"));
+        // `init` は囲む型が値の型に、メソッドはレシーバに入る
+        for spelling in ["init()", "func f()"] {
+            assert_eq!(
+                member(spelling, "Array<any P>"),
+                member(spelling, "Array<P>"),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]
