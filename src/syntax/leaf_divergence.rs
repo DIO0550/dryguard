@@ -140,7 +140,8 @@ enum Spelling {
     /// チャンクが束縛した名前。**一貫した付け替えは違いに数えない。**
     Bound(String),
     /// それ以外の葉（外を指す名前・リテラル・子を持たない構文ノード）。綴りで比べる。
-    /// 補間を持つ文字列は、補間の区間を綴り直したもの（[`literal_spelling_of`]）。
+    /// 補間を持つ文字列は、補間の区間を綴り直したもの（[`literal_spelling_of`]）。Swift の
+    /// 複数行の文字列は、さらに閉じる区切りの字下げを外したもの（[`swift_dedented_spelling_of`]）。
     Fixed(String),
 }
 
@@ -163,7 +164,8 @@ impl ChunkLeaves {
     /// チャンクのノードから作る。
     ///
     /// `node` はチャンクのノード、`own_name` はそのチャンクの名前のノード（無名なら `None`）、
-    /// `source` はそれを含むファイル全体のソース、`grammar` は束縛の形を見分けるのに使う文法。
+    /// `source` はそれを含むファイル全体のソース、`grammar` は束縛の形と、
+    /// 複数行の文字列の字下げの外し方を見分けるのに使う文法。
     pub fn from_node(
         node: Node<'_>,
         own_name: Option<Node<'_>>,
@@ -177,6 +179,7 @@ impl ChunkLeaves {
             source,
             bound: &bound,
             signature_types: &signature_types,
+            grammar,
         };
 
         let spelled = token_nodes_of(node)
@@ -360,6 +363,8 @@ struct SpellingContext<'tree, 'context> {
     bound: &'context HashMap<String, usize>,
     /// チャンク自身のシグネチャに書かれた型のノード（[`signature_type_nodes_of`]）。
     signature_types: &'context [Node<'tree>],
+    /// チャンクを含むファイルの文法。
+    grammar: Grammar,
 }
 
 impl<'tree> SpellingContext<'tree, '_> {
@@ -382,7 +387,7 @@ impl<'tree> SpellingContext<'tree, '_> {
         }
 
         let text = match token {
-            Token::Literal(_) => literal_spelling_of(node, self.source),
+            Token::Literal(_) => self.literal_spelling_of(node),
             Token::Identifier | Token::Syntax(_) => text_of(node, self.source).to_owned(),
         };
         if self.own_name == Some(node) {
@@ -400,6 +405,22 @@ impl<'tree> SpellingContext<'tree, '_> {
         Spelling::Fixed(text)
     }
 
+    /// リテラル 1 つの綴り。Swift の複数行の文字列は、閉じる区切りの前の空白を各行から外す
+    /// （[`swift_dedented_spelling_of`]）。外せない形は外す前の綴りを返す。
+    ///
+    /// **文法で Swift に限る。** 種別名は文法ごとの名前で、`raw_string_literal` は Rust と共有する。
+    /// 今は種別と綴りの形でも他の文法は外れるが、字下げの規則は Swift のものなので、文法の更新で
+    /// 種別名や綴りの形が重なっても当てない（漏れても外さない側＝ `REVIEW` 側に倒れる）。
+    fn literal_spelling_of(&self, node: Node<'_>) -> String {
+        let spelling = literal_spelling_of(node, self.source);
+        let swift_multi_line =
+            self.grammar == Grammar::Swift && SWIFT_MULTI_LINE_STRING_KINDS.contains(&node.kind());
+        if !swift_multi_line {
+            return spelling;
+        }
+        swift_dedented_spelling_of(&spelling).unwrap_or(spelling)
+    }
+
     /// そのノードが、チャンク自身のシグネチャに書かれた型の中にあるか。
     fn is_in_signature_type(&self, node: Node<'_>) -> bool {
         let range = node.byte_range();
@@ -408,6 +429,66 @@ impl<'tree> SpellingContext<'tree, '_> {
             covering.start <= range.start && range.end <= covering.end
         })
     }
+}
+
+/// 複数行で書ける Swift の文字列の種別。生文字列（`#"""…"""#`）も同じ字下げの規則を持つ。
+/// 一行で書いたものは [`swift_dedented_spelling_of`] が区切りの形で除く。
+const SWIFT_MULTI_LINE_STRING_KINDS: [&str; 2] =
+    ["multi_line_string_literal", "raw_string_literal"];
+
+/// 複数行の文字列を開く・閉じる区切りの引用符。
+const MULTI_LINE_QUOTES: &str = "\"\"\"";
+
+/// 生文字列の区切りに付ける記号。
+const EXTENDED_DELIMITER: char = '#';
+
+/// Swift の複数行の文字列の綴りから、閉じる区切りの前の空白を、2 行目以降の各行から外したもの。
+///
+/// 外した後の綴りが `--explain` に出る（補間を `\(…)` に綴り直すのと同じ扱い）。
+/// `None`: 1 行目が開く区切りだけでない（一行の文字列を含む）、最後の行が空白と閉じる区切りだけで
+/// ない、またはどれかの行がその空白で始まらず、空白だけの行としてもその空白の先頭部分でない。
+/// どれも外すと値の違いを消しうるので、
+/// 呼び出し側は外す前の綴りで比べる（違いが残る `REVIEW` 側）。
+///
+/// **Why not（空白を外せるだけ外す）**: 閉じる区切りより深い空白は値に残る。字下げの足りない行は
+/// コンパイルできず、外すと形の違う 2 つが同じ綴りになる。
+fn swift_dedented_spelling_of(spelling: &str) -> Option<String> {
+    let delimiter_length = spelling.len() - spelling.trim_start_matches(EXTENDED_DELIMITER).len();
+    let delimiter = EXTENDED_DELIMITER.to_string().repeat(delimiter_length);
+    let opener = format!("{delimiter}{MULTI_LINE_QUOTES}");
+    let closer = format!("{MULTI_LINE_QUOTES}{delimiter}");
+
+    let lines: Vec<&str> = spelling.split('\n').collect();
+    let (first, rest) = lines.split_first()?;
+    if *first != opener {
+        return None;
+    }
+    let (last, middle) = rest.split_last()?;
+    let indentation = last.strip_suffix(closer.as_str())?;
+    if !indentation
+        .chars()
+        .all(|character| character == ' ' || character == '\t')
+    {
+        return None;
+    }
+
+    let mut dedented = vec![opener.as_str()];
+    for line in middle {
+        dedented.push(dedented_line_of(line, indentation)?);
+    }
+    dedented.push(&closer);
+    Some(dedented.join("\n"))
+}
+
+/// 複数行の文字列の 1 行から、閉じる区切りの前の空白 `indentation` を外したもの。
+///
+/// 空白だけの行は `indentation` に届かなくてよく、その先頭部分なら空行になる。
+/// `None`: どちらにも当たらない（空白の種類が違う、字下げが足りない）。
+fn dedented_line_of<'line>(line: &'line str, indentation: &str) -> Option<&'line str> {
+    if let Some(rest) = line.strip_prefix(indentation) {
+        return Some(rest);
+    }
+    indentation.starts_with(line).then_some("")
 }
 
 /// 補間の区間を開く字句と閉じる字句（Swift の `\(` と `)`）。
@@ -1888,5 +1969,164 @@ mod tests {
         );
 
         assert_ne!(divergence, vec!["identical"]);
+    }
+
+    /// `return` で複数行の文字列 1 つを返す Swift の関数。`literal` は文字列の綴りそのもの。
+    fn swift_function_returning(literal: &str) -> String {
+        format!("func describe() -> String {{\n    return {literal}\n}}")
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_differing_only_in_indentation_do_not_diverge() {
+        // 閉じる `"""` の前の空白は各行から外れるので、入れ子の深さだけが違う 2 つは同じ値
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    q\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        q\n        \"\"\""),
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_differing_in_indentation_beyond_the_closing_delimiter_diverge()
+     {
+        // 閉じる `"""` より深い空白は値に残る。違いは外した後の綴りで出る
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n      q\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        q\n        \"\"\""),
+        );
+
+        assert_eq!(divergence, vec!["\"\"\"\n  q\n\"\"\" ↔ \"\"\"\nq\n\"\"\""]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_blank_lines_differing_only_in_indentation_do_not_diverge()
+     {
+        // 空白だけの行は閉じる `"""` の字下げに届かなくてよく、届かなければ空行になる
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    a\n\n  \n    b\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        a\n\n        \n        b\n        \"\"\""),
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_continuing_lines_differing_only_in_indentation_do_not_diverge()
+     {
+        // 行末の `\` で続けた次の行も字下げが外れる（SE-0182）
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    one \\\n    two\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        one \\\n        two\n        \"\"\""),
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_renaming_a_binder_inside_an_interpolation_and_indented_differently_do_not_diverge()
+     {
+        let divergence = swift_divergence(
+            "func describe(_ rate: Int) -> String {\n    return \"\"\"\n    rate: \\(rate)\n    \"\"\"\n}",
+            "func label(_ fee: Int) -> String {\n        return \"\"\"\n        rate: \\(fee)\n        \"\"\"\n}",
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_indented_with_tabs_differing_only_in_indentation_do_not_diverge()
+     {
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n\tq\n\t\"\"\""),
+            &swift_function_returning("\"\"\"\n\t\tq\n\t\t\"\"\""),
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_a_line_short_of_the_closing_indentation_diverge()
+     {
+        // 中身の行が閉じる `"""` の字下げで始まらない形は外さない。外せるだけ外すと 2 つとも `q` になる
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n  q\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n      q\n        \"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n  q\n    \"\"\" ↔ \"\"\"\n      q\n        \"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_extended_delimiters_differing_only_in_indentation_do_not_diverge()
+     {
+        // 生文字列の複数行も同じ字下げの規則を持つ
+        let divergence = swift_divergence(
+            &swift_function_returning("#\"\"\"\n    q\n    \"\"\"#"),
+            &swift_function_returning("#\"\"\"\n        q\n        \"\"\"#"),
+        );
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_text_after_the_opening_delimiter_diverge() {
+        // 開く区切りの後ろに文字がある形は外さない。外すと 1 行目の残りが綴りから消える
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"a\n    q\n    \"\"\""),
+            &swift_function_returning("\"\"\"b\n    q\n    \"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"a\n    q\n    \"\"\" ↔ \"\"\"b\n    q\n    \"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_text_before_the_closing_delimiter_diverge() {
+        // 閉じる区切りの前に文字がある形は外さない。外すとその文字が字下げとして全行から消える
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    x\"\"\""),
+            &swift_function_returning("\"\"\"\n    y\"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n    x\"\"\" ↔ \"\"\"\n    y\"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_swift_multi_line_strings_with_a_blank_line_of_other_whitespace_diverge() {
+        // 空白だけの行でも、閉じる区切りの空白の先頭部分でなければ外さない（空白の種類が違う）
+        let divergence = swift_divergence(
+            &swift_function_returning("\"\"\"\n    a\n\t\n    \"\"\""),
+            &swift_function_returning("\"\"\"\n        a\n\t\n        \"\"\""),
+        );
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n    a\n\t\n    \"\"\" ↔ \"\"\"\n        a\n\t\n        \"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_leaves_of_java_text_blocks_differing_only_in_indentation_diverge() {
+        // Java のテキストブロック（`string_literal`）は外す規則が Swift と違う。書かれたとおりに比べる
+        let divergence = java_divergence(
+            "class C {\n    String f() {\n        return \"\"\"\n            q\n            \"\"\";\n    }\n}",
+            "class C {\n    String f() {\n            return \"\"\"\n                q\n                \"\"\";\n    }\n}",
+        );
+
+        assert_eq!(
+            divergence,
+            vec![
+                "\"\"\"\n            q\n            \"\"\" ↔ \"\"\"\n                q\n                \"\"\""
+            ]
+        );
     }
 }
