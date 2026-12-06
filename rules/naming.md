@@ -141,7 +141,7 @@ if structurally_similar && domains_differ { ... }
 | `parameter annotation` | 引数 1 つ分の `type annotation`。**引数ごとに答えが違う** |
 | `site-dependent spelling` | **型名にならないのに、指す先が書かれた場所で決まる**綴り（`typeof localValue` / `{ [key]: string }` / `import("./local").T` / `this`）。型名のノードにならないので、尋ねる位置そのものを作れない。**Rust では直接囲む impl で置換できない Self を数える**。Self を含む関連型は末尾の位置を尋ね、解決できなければその理由を出す。impl の対象型へ置換できた Self / レシーバ（関連型 RHS の Self を含む）と、展開できた関連型は数えない。**Swift では `Self` を数える**（プロトコルの拡張では採用する型ごとに違う） |
 | `bound value name` | そのシグネチャの引数が束縛した値の名前。`typeof x` の `x` がこれなら、指す先は**書かれた場所ではなくシグネチャ**が決める。**比較に残る形には持ち込まない**（引数の名前は型を変えない） |
-| `type structure` | `type spelling` を構文木から読んだ形。**書かれ方の違い**（括弧・引数名・タプルのラベル・共用体の並び）を落としてある。**Swift は引数のラベルを残し、内部名を落とす**（`syntax::swift_callable`）。省略形（`T?` / `[T]` / `[K: V]` / `()`）は、標準ライブラリを指すと辿れた名前の形と同じにする |
+| `type structure` | `type spelling` を構文木から読んだ形。**書かれ方の違い**（括弧・引数名・タプルのラベル・共用体の並び）を落としてある。**Swift は引数のラベルを残し、内部名を落とす**（`syntax::swift_callable`）。省略形（`T?` / `[T]` / `[K: V]` / `()`）は、標準ライブラリを指すと辿れた名前の形と同じにする。`any P` は、メタタイプの基底の直下（`(any P).Type`）を除いて `P` と同じにする |
 | `callable` | 呼べる型（関数型・構築型）1 つ分の `type structure`。型変数・引数・戻り値を持つ |
 | `trait bound` | 型（多くは関数が束縛した型変数）に課された、満たすべきトレイト 1 つ。**左辺の型と境界 1 つの組**で持ち、inline と `where` の書き分け・`+` の並び・同じ左辺への述語の分け方を落としてある（`syntax::rust_callable`）。Swift の境界（プロトコルへの準拠と `==`）も同じ形で持ち、`P & Q` は 2 つの組に割る（`syntax::swift_callable`）。Java の型変数の境界（`<T extends A & B>`）も同じ形で持ち、`&` の並びを落とす（`syntax::java_callable`） |
 | `spelled type` | `type structure` のうち、**分解せず綴りのまま持つ**もの。比較も綴りで行う |

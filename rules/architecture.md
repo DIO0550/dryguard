@@ -375,8 +375,7 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 `Swift.swiftinterface` で確認）。見分けるのは使用側の綴りではなく宣言の行で、生成インタフェースのファイルの先頭は数えない
 （利用者が宣言し直した `AnyObject` は当たらない）。`NSRange` = `_NSRange`・`PlaygroundQuickLook` = `_PlaygroundQuickLook` は
 右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。
-**残る偽の断定**: `AnyObject` と `any AnyObject` は同じ型だが重ならない（`NotUnifiable`）。ほかのプロトコルの
-`P` と `any P` と同じ既存の欠陥（#592）。型引数の `any` は外せない（`MetatypeOf<any P>` は `(any P).Type`）ので、読む時点では落とさない。
+`AnyObject` と `any AnyObject` は、ほかのプロトコルの `P` と `any P` と同じく重なる（下の「Swift の `any` は…」）。
 `Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。
 **標準ライブラリ以外のモジュールで修飾した型名（`Foundation.Date` / `Shop.Ledger`）は、末尾がファイルの直下の型の宣言へ
 辿れたときだけ前の区切りを落とす**（`syntax::swift_callable` の `without_module_qualifier`）。型のメンバーとして解決した名前の宣言は
@@ -414,6 +413,13 @@ definition を向ける。ツリー上の `user_type`・`metatype`・`bracket_qu
 収まるかを確認する。
 Swift の definition が空の場合は `NoSwiftDefinitionSite` とし、テキストでは sourcekit-lsp の応答を説明する。
 Swift の JSON では空の definition を `no-definition-site` で表す。
+
+**Swift の `any` は、メタタイプの基底の直下にあるものだけを比較に残す。** `any X` は `X` がプロトコル（とその合成）の
+ときしか書けず、そのプロトコルを `any` 無しで書いた `X` は、メタタイプの基底の直下以外では同じ existential を指す。
+**外す向き**（`any P` → `P`）にすれば、`X` がプロトコルかを宣言から知らなくてよい。外すのは `SwiftCallable::from_spelling` が
+**エイリアスの当てはめと囲む型の読み取りを終えた後**（`SwiftType::without_plain_any`）で、読む時点では外さない —
+型引数の `any` は当てはめでメタタイプの基底になりうる（`MetatypeOf<any P>` は `(any P).Type`）。エイリアスの右辺（`SwiftOpenedType`）も
+`any` を持ったままキャッシュする。`some P` は別の型なので残す。
 
 **Java の型名は definition で辿り、宣言の場所でそのまま比べる。** jdtls 1.63.0 の typeDefinition は
 結果を持たない応答を返すので definition を尋ねる（`semantics::resolved_type` の

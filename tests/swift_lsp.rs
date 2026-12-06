@@ -435,13 +435,19 @@ fn test_sourcekit_lsp_standard_library_any_object_is_compared_by_its_declaration
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
-fn test_sourcekit_lsp_any_object_spelled_with_any_is_not_unified_yet() {
-    // 同じ型だが、`any P` と `P` は今も重ならない（#592）。`AnyObject` もほかのプロトコルと
-    // 同じ答えになることを固定する。直したら Unifiable へ反転する
-    assert_eq!(
-        type_signature_match_of("objected", "existentialObject"),
-        TypeSignatureMatch::NotUnifiable
-    );
+fn test_sourcekit_lsp_protocols_spelled_with_and_without_any_are_unifiable() {
+    // `any` を付けない `P` と `any P` は同じ existential を指す
+    for (bare, spelled_with_any) in [
+        ("objected", "existentialObject"),
+        ("described", "existentialDescribed"),
+        ("sendableObject", "existentialSendableObject"),
+    ] {
+        assert_eq!(
+            type_signature_match_of(bare, spelled_with_any),
+            TypeSignatureMatch::Unifiable,
+            "{bare} / {spelled_with_any}"
+        );
+    }
 }
 
 #[test]

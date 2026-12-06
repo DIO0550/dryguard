@@ -118,6 +118,22 @@ func existentialObject(value: any AnyObject) -> Int {
     0
 }
 
+func described(value: CustomStringConvertible) -> Int {
+    0
+}
+
+func existentialDescribed(value: any CustomStringConvertible) -> Int {
+    0
+}
+
+func sendableObject(value: AnyObject & Sendable) -> Int {
+    0
+}
+
+func existentialSendableObject(value: any AnyObject & Sendable) -> Int {
+    0
+}
+
 func qualifiedObject(value: Swift.AnyObject) -> Int {
     0
 }
