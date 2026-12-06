@@ -19,7 +19,7 @@
 //! **綴りを読む部分は LSP を呼ばない**ので、サーバが無くても確かめられる
 //! (`rules/tdd.md`「`lsp` は『応答を受け取ってから先』を切り出す」)。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,7 +37,8 @@ use crate::syntax::rust_callable::{
     primitive_spelling_of,
 };
 use crate::syntax::swift_callable::{
-    STANDARD_SUGAR_NAMES, SwiftAliasFailure, SwiftAliasSource, SwiftOpenedType, SwiftTypeResolution,
+    STANDARD_SUGAR_NAMES, SwiftAliasFailure, SwiftAliasSource, SwiftOpenedType,
+    SwiftTypeResolution, file_level_type_positions_of, is_file_level_generated_declaration,
 };
 use crate::syntax::tree::Grammar;
 use crate::syntax::type_reference::TypeReference;
@@ -458,6 +459,9 @@ pub struct SwiftDeclarationCache {
     generated_interfaces: SwiftGeneratedInterfaces,
     opened: Vec<(DeclarationSite, SwiftOpenedType, usize)>,
     named_sites: HashMap<SwiftUseSite, SwiftNamedSite>,
+    /// 利用者のソースのファイルの直下にある型の宣言の名前の位置。**ファイルごとに 1 回だけ**
+    /// 構文解析する（同じファイルの別の宣言へ辿るたびに読み直さない）。読めないファイルは空。
+    file_level_positions: HashMap<PathBuf, HashSet<SourcePosition>>,
 }
 
 /// 型名の使用位置。ドキュメントのパスと、型名の位置と、その綴り。
@@ -638,6 +642,11 @@ impl SwiftDeclarationCache {
                 .and_then(|name| self.generated_interfaces.interface_of(path, name))
                 .filter(|interface| interface.contains_declaration_position(position))
         };
+        let generated_file_level = generated.map(|interface| {
+            interface
+                .line_of(position)
+                .is_some_and(|line| is_file_level_generated_declaration(line, position.character()))
+        });
         let identity = match generated {
             Some(interface) => format!(
                 "@swift-interface({}, {}, {})",
@@ -657,7 +666,39 @@ impl SwiftDeclarationCache {
                 )
             }
         };
-        SwiftTypeResolution::Declared { identity, standard }
+        let file_level = match generated_file_level {
+            Some(file_level) => file_level,
+            None => !standard && !at_start && self.is_file_level_source_site(path, position),
+        };
+        SwiftTypeResolution::Declared {
+            identity,
+            standard,
+            file_level,
+        }
+    }
+
+    /// 利用者のソースの `path` で、`position` がファイルの直下の型の宣言の名前か。
+    ///
+    /// **`.swiftinterface` は読まない。** 生成インタフェースでないインタフェース（ツールチェーンの
+    /// `Foundation.swiftmodule/...swiftinterface` など）は本体の無い関数を並べて木が壊れるので、
+    /// 直下と言わない（前の区切りを残す偽陰性側）。
+    fn is_file_level_source_site(&mut self, path: &Path, position: SourcePosition) -> bool {
+        let interface = path
+            .extension()
+            .is_some_and(|extension| extension == SWIFT_INTERFACE_EXTENSION);
+        if interface {
+            return false;
+        }
+        if !self.file_level_positions.contains_key(path) {
+            let positions = self
+                .source_of(path)
+                .map(|source| file_level_type_positions_of(&source))
+                .unwrap_or_default();
+            self.file_level_positions.insert(path.to_owned(), positions);
+        }
+        self.file_level_positions
+            .get(path)
+            .is_some_and(|positions| positions.contains(&position))
     }
 }
 
@@ -2475,6 +2516,66 @@ done
             cache.declared_resolution_of(&from_use),
             cache.declared_resolution_of(&from_alias)
         );
+    }
+
+    /// 宣言の場所を引いた答えが、ファイルの直下の宣言と言うか。
+    fn is_file_level(cache: &mut SwiftDeclarationCache, site: &DeclarationSite) -> bool {
+        let SwiftTypeResolution::Declared { file_level, .. } = cache.declared_resolution_of(site)
+        else {
+            panic!("宣言の場所は Declared になる");
+        };
+        file_level
+    }
+
+    const NESTING_SOURCE: &str =
+        "import Swift\npublic struct Date {\n  public struct Style {}\n}\n";
+
+    #[test]
+    fn test_swift_generated_interface_declaration_is_file_level_only_when_unindented() {
+        let fixture = SwiftInterfaceFixtures::new("swift-file-level-generated");
+        let mut cache = SwiftDeclarationCache::default();
+        let top = fixture.site(
+            "sourcekit-lsp/GeneratedInterfaces/1/FoundationEssentials.swiftinterface",
+            Some(NESTING_SOURCE),
+            2,
+            "public struct ",
+        );
+        let nested = fixture.site(
+            "sourcekit-lsp/GeneratedInterfaces/1/FoundationEssentials.swiftinterface",
+            None,
+            3,
+            "  public struct ",
+        );
+
+        assert!(is_file_level(&mut cache, &top));
+        assert!(!is_file_level(&mut cache, &nested));
+    }
+
+    #[test]
+    fn test_swift_user_source_declaration_is_file_level_only_directly_under_the_file() {
+        let fixture = SwiftInterfaceFixtures::new("swift-file-level-source");
+        let mut cache = SwiftDeclarationCache::default();
+        let source = "struct Ledger {\n    struct Entry {}\n}\n";
+        let top = fixture.site("Sources/Shop/Ledger.swift", Some(source), 1, "struct ");
+        let nested = fixture.site("Sources/Shop/Ledger.swift", None, 2, "    struct ");
+
+        assert!(is_file_level(&mut cache, &top));
+        assert!(!is_file_level(&mut cache, &nested));
+    }
+
+    #[test]
+    fn test_swift_toolchain_interface_declaration_is_not_file_level() {
+        // 生成インタフェースでない `.swiftinterface` は、字下げなしの宣言でも直下と言わない
+        let fixture = SwiftInterfaceFixtures::new("swift-file-level-toolchain");
+        let mut cache = SwiftDeclarationCache::default();
+        let site = fixture.site(
+            "usr/lib/swift/linux/Foundation.swiftmodule/x86_64-unknown-linux-gnu.swiftinterface",
+            Some(NESTING_SOURCE),
+            2,
+            "public struct ",
+        );
+
+        assert!(!is_file_level(&mut cache, &site));
     }
 
     /// 実ファイルで内容の照合と、読めない場所のフォールバックを確かめる。

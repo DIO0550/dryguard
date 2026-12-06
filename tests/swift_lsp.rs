@@ -459,6 +459,30 @@ fn test_sourcekit_lsp_standard_library_types_qualified_with_the_module_are_unifi
 
 #[test]
 #[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_types_qualified_with_another_module_are_unifiable() {
+    // `Foundation.Date` の宣言は再輸出元の FoundationEssentials にあり、前の区切りのモジュール名と一致しない
+    assert_eq!(
+        type_signature_match_of("qualifiedDate", "dated"),
+        TypeSignatureMatch::Unifiable
+    );
+    assert_eq!(
+        type_signature_match_of("qualifiedLedger", "ledgered"),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_nested_types_qualified_with_the_module_keep_the_enclosing_type() {
+    // `Shop.Ledger.Entry` は `Ledger` の中の型。前の区切りを落とすのはファイル直下の宣言だけ
+    assert_eq!(
+        type_signature_match_of("qualifiedEntry", "ledgered"),
+        TypeSignatureMatch::NotUnifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
 fn test_sourcekit_lsp_any_object_is_unifiable_across_documents() {
     // sourcekit-lsp は尋ねたドキュメントごとに生成インタフェースの置き場所を変える
     let first = signature_fixture("Signatures.swift", "objected");

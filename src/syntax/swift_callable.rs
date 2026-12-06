@@ -16,7 +16,7 @@
 //! （`rules/architecture.md`「依存方向のルール」）。型名ごとに宣言まで辿った答え
 //! （[`SwiftTypeResolution`]）は呼び出し側が渡す。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use tree_sitter::Node;
 
@@ -195,8 +195,13 @@ pub(crate) enum SwiftAliasFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SwiftTypeResolution {
     /// 宣言まで辿れた型。`identity` は宣言の場所から作った綴り、`standard` はその宣言が
-    /// 標準ライブラリにあるか（省略形と重ねてよいか）。
-    Declared { identity: String, standard: bool },
+    /// 標準ライブラリにあるか（省略形と重ねてよいか）、`file_level` はその宣言がファイルの
+    /// 直下にあるか（パスで書いた型名の前の区切りがモジュールに限られるか）。
+    Declared {
+        identity: String,
+        standard: bool,
+        file_level: bool,
+    },
     /// `typealias` を開いた右辺。ジェネリックな宣言なら、使用側の型引数を当てはめる前の形。
     Opened(SwiftOpenedType),
 }
@@ -486,6 +491,79 @@ fn is_openable_context(declaration: Node<'_>, source: &str) -> bool {
         current = ancestor.parent();
     }
     true
+}
+
+/// ファイルの直下に置ける型の宣言の字句。**許可リスト** — 一覧に無い宣言（`extension` は
+/// 宣言する名前を持たない）はファイルの直下と言わない（前の区切りを残す偽陰性側）。
+const FILE_LEVEL_DECLARATION_KINDS: [&str; 5] = ["struct", "class", "enum", "actor", "protocol"];
+
+/// 型の宣言の種別のうち、名前を `name` に持つもの。`protocol` は別の種別になる。
+const NAMED_TYPE_DECLARATION_KINDS: [&str; 2] = [TYPE_DECLARATION_KIND, "protocol_declaration"];
+
+/// 利用者のソース `source` で、**ファイルの直下**にある型の宣言の名前の位置。
+///
+/// 型のメンバーとして解決した名前の宣言は型の本体の中にあるので、ここに入る位置へ辿れた
+/// `M.X` の前の区切りはモジュールに限られる（[`SwiftTypeResolution::Declared`] の `file_level`）。
+///
+/// **木に壊れた場所があれば空。** tree-sitter はエラーから回復するときに入れ子の宣言を
+/// ファイルの直下へ付け直しうるので、直下と言うと別の型の 2 つが重なる（偽陽性）。
+pub(crate) fn file_level_type_positions_of(source: &str) -> HashSet<SourcePosition> {
+    let Ok(tree) = SyntaxTree::from_source(source, Grammar::Swift) else {
+        return HashSet::new();
+    };
+    if tree.has_error() {
+        return HashSet::new();
+    }
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    let declarations: Vec<Node<'_>> = root.named_children(&mut cursor).collect();
+    declarations
+        .into_iter()
+        .filter(|declaration| NAMED_TYPE_DECLARATION_KINDS.contains(&declaration.kind()))
+        .filter(|declaration| {
+            declaration
+                .child_by_field_name(DECLARATION_KIND_FIELD)
+                .and_then(|kind| source.get(kind.byte_range()))
+                .is_some_and(|kind| FILE_LEVEL_DECLARATION_KINDS.contains(&kind))
+        })
+        .filter_map(|declaration| declaration.child_by_field_name("name"))
+        .filter(|name| name.kind() == TYPE_IDENTIFIER_KIND)
+        .filter_map(|name| source_position_of(name, source))
+        .collect()
+}
+
+/// sourcekit-lsp の生成インタフェースの 1 行 `line` で、名前が UTF-16 の列 `character` から
+/// 始まる宣言が、**ファイルの直下**の型の宣言か。
+///
+/// 字下げが無く、名前の直前の語が [`FILE_LEVEL_DECLARATION_KINDS`] の 1 つのときだけ `true`。
+///
+/// **Why**: 生成インタフェースは本体の無い関数を並べ、根が ERROR になるので木で見られない。
+/// メンバーは字下げして書かれる（sourcekit-lsp 6.4.2 で実測。`public struct Date` は字下げなし、
+/// `Date` の中の型は字下げあり）ので、[`SwiftAliasSource::from_generated_interface`] と同じく
+/// 字下げで直下を見分ける。
+pub(crate) fn is_file_level_generated_declaration(line: &str, character: usize) -> bool {
+    if line.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let mut column = 0;
+    let mut name_start = None;
+    for (offset, letter) in line.char_indices() {
+        if column == character {
+            name_start = Some(offset);
+            break;
+        }
+        column += letter.len_utf16();
+    }
+    let Some(preceding) = name_start.and_then(|offset| line.get(..offset)) else {
+        return false;
+    };
+    // 名前の直前は空白で区切った宣言の字句。本体の `{` より後ろは直下の宣言ではない
+    let separated = preceding.ends_with(char::is_whitespace) && !preceding.contains('{');
+    separated
+        && preceding
+            .split_whitespace()
+            .next_back()
+            .is_some_and(|keyword| FILE_LEVEL_DECLARATION_KINDS.contains(&keyword))
 }
 
 /// Swift の関数・`init`・`deinit` 1 つ分の、単一化の可否を比べられる形。
@@ -1705,9 +1783,14 @@ impl<'source> SwiftSpelling<'source> {
         self.type_names.insert(name);
         match resolution {
             None => SwiftType::Named(path),
-            Some(SwiftTypeResolution::Declared { identity, standard }) => SwiftType::Named(
-                declared_path_of(identity, without_standard_module(path, standard)),
-            ),
+            Some(SwiftTypeResolution::Declared {
+                identity,
+                standard,
+                file_level,
+            }) => SwiftType::Named(declared_path_of(
+                identity,
+                without_module_qualifier(path, standard, file_level),
+            )),
             Some(SwiftTypeResolution::Opened(opened)) => {
                 match self.substituted(&opened, &path, numbered_before) {
                     Ok(applied) => applied,
@@ -1881,35 +1964,48 @@ impl<'source> SwiftSpelling<'source> {
     }
 }
 
-/// 名前のパスの末尾の名前を、宣言の場所の綴りに置き換える。**前の区切りは綴りのまま残す。**
+/// 名前のパスから、モジュールの区切りを落としたパス。モジュールで修飾していなければそのまま。
 ///
-/// **Why**: 尋ねるのは末尾の名前の位置で、宣言の場所が決まるのは末尾だけ。前の区切りを落とすと、
-/// 末尾がプロトコルの `associatedtype` を指す `IntBag.Element` と `StrBag.Element` が同じ形になる
-/// （偽陽性）。
+/// **宣言がファイルの直下にあれば、前の区切りをすべて落とす**（`file_level`）。型のメンバーとして
+/// 解決した名前の宣言は型の中にあるので、直下の宣言へ辿れた `M.X` / `M.Sub.X` の前の区切りは
+/// モジュールに限られる。モジュールの名前とは照合しない — `Foundation.Date` の宣言は再輸出元の
+/// `FoundationEssentials` にある（sourcekit-lsp 6.4.2 で実測）。前の区切りに型引数があれば
+/// モジュールではないので残す。
 ///
-/// **Why not（区切りを落として `Inner` と `Holder.Inner` を重ねる）**: 上の偽陽性と引き換えになる。
-/// 前の区切りが残っても、同じ綴りで書いた 2 つは今までどおり重なる（偽陰性は綴りの違いだけ）。
-/// 標準ライブラリの宣言へ辿れた `Swift.X` から、モジュールの区切りを落とした `X`。
+/// **標準ライブラリへ辿れた `Swift.X` も落とす。** ツールチェーンのインタフェースの宣言は
+/// 直下かを確かめないので、`file_level` とは別に残す。利用者が `Swift` という型を宣言して
+/// その中の型を書いた形は、標準ライブラリを指さないので区切りを残す。
 ///
-/// **標準ライブラリへ辿れたときだけ落とす。** 宣言の場所は末尾の名前が決めるので、モジュールの
-/// 区切りを綴りのまま残すと `Swift.Int` と `Int` が重ならない。利用者が `Swift` という型を
-/// 宣言してその中の型を書いた形は、標準ライブラリを指さないので区切りを残す。
-fn without_standard_module(
+/// **Why not（いつも前の区切りを落とす）**: 末尾がプロトコルの `associatedtype` を指す
+/// `IntBag.Element` と `StrBag.Element` が同じ宣言の場所になる（偽陽性）。入れ子の型の
+/// `Holder.Inner` と `Inner` が重ならないのは、綴りの違いによる偽陰性として残る。
+fn without_module_qualifier(
     path: Vec<(String, Vec<SwiftType>)>,
     standard: bool,
+    file_level: bool,
 ) -> Vec<(String, Vec<SwiftType>)> {
-    let module_qualified = match path.as_slice() {
+    let Some((_, front)) = path.split_last() else {
+        return path;
+    };
+    let qualified_by_modules =
+        !front.is_empty() && front.iter().all(|(_, arguments)| arguments.is_empty());
+    let standard_qualified = match path.as_slice() {
         [(module, module_arguments), _] => {
             module == STANDARD_LIBRARY_MODULE && module_arguments.is_empty()
         }
         _ => false,
     };
-    if !(standard && module_qualified) {
+    let module_qualified = (file_level && qualified_by_modules) || (standard && standard_qualified);
+    if !module_qualified {
         return path;
     }
-    path.into_iter().skip(1).collect()
+    path.into_iter().next_back().into_iter().collect()
 }
 
+/// 名前のパスの末尾の名前を、宣言の場所の綴りに置き換える。前の区切りは
+/// [`without_module_qualifier`] が落とさなかった分を綴りのまま残す。
+///
+/// **Why**: 尋ねるのは末尾の名前の位置で、宣言の場所が決まるのは末尾だけ。
 fn declared_path_of(
     identity: String,
     mut path: Vec<(String, Vec<SwiftType>)>,
@@ -2047,6 +2143,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: true,
+            file_level: false,
         })
     }
 
@@ -2055,6 +2152,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: false,
+            file_level: false,
         })
     }
 
@@ -2914,6 +3012,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: false,
+            file_level: false,
         }
     }
 
@@ -2922,6 +3021,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: true,
+            file_level: false,
         }
     }
 
@@ -2947,6 +3047,112 @@ mod tests {
         table: &[(&str, SwiftTypeResolution)],
     ) -> SwiftCallable {
         SwiftCallable::from_spelling(spelling, &resolving(table), None).expect("読める綴り")
+    }
+
+    /// 宣言の場所 `identity` まで辿れた、ファイルの直下に宣言された型。
+    fn file_level_at(identity: &str) -> SwiftTypeResolution {
+        SwiftTypeResolution::Declared {
+            identity: identity.to_owned(),
+            standard: false,
+            file_level: true,
+        }
+    }
+
+    #[test]
+    fn test_from_spelling_drops_the_modules_of_a_file_level_declaration() {
+        let date = file_level_at("Date@essentials");
+        let table = [
+            ("Date", date.clone()),
+            ("Foundation.Date", date.clone()),
+            ("Foundation.Sub.Date", date),
+        ];
+
+        let plain = resolved_callable_of("func f(x: Date)", &table);
+        // 宣言は再輸出元にあり、前の区切りのモジュール名とは一致しなくてよい
+        assert_eq!(
+            resolved_callable_of("func f(x: Foundation.Date)", &table),
+            plain
+        );
+        assert_eq!(
+            resolved_callable_of("func f(x: Foundation.Sub.Date)", &table),
+            plain
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_keeps_the_enclosing_type_of_a_nested_declaration() {
+        let table = [
+            ("Inner", declared_at("Inner@user")),
+            ("Holder.Inner", declared_at("Inner@user")),
+        ];
+
+        assert_ne!(
+            resolved_callable_of("func f(x: Holder.Inner)", &table),
+            resolved_callable_of("func f(x: Inner)", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_keeps_a_qualifier_with_type_arguments() {
+        // モジュールは型引数を取らないので、`Outer<Int>.Date` の `Outer` は型
+        let date = file_level_at("Date@essentials");
+        let table = [
+            ("Date", date.clone()),
+            ("Int", standard_at("Int@standard")),
+            ("Outer.Date", date),
+        ];
+
+        assert_ne!(
+            resolved_callable_of("func f(x: Outer<Int>.Date)", &table),
+            resolved_callable_of("func f(x: Date)", &table)
+        );
+    }
+
+    #[test]
+    fn test_file_level_type_positions_are_the_names_directly_under_the_file() {
+        let source =
+            "struct Ledger {\n    struct Entry {}\n}\nprotocol Bag {}\nextension Ledger {}\n";
+        let positions = file_level_type_positions_of(source);
+        let at = |row: usize, preceding: &str| {
+            SourcePosition::from_preceding_text(
+                crate::line_number::LineNumber::new(row).expect("正の行番号"),
+                preceding,
+            )
+        };
+
+        assert_eq!(
+            positions,
+            HashSet::from([at(1, "struct "), at(4, "protocol ")])
+        );
+    }
+
+    #[test]
+    fn test_file_level_type_positions_are_empty_for_a_broken_tree() {
+        // `{` の欠けた `Ledger` から回復すると、入れ子の `Entry` がファイルの直下に付け直される
+        assert!(
+            file_level_type_positions_of("struct Ledger \n    struct Entry {}\n}\n").is_empty()
+        );
+        // 対照: 閉じれば直下の宣言が返る
+        assert!(
+            !file_level_type_positions_of("struct Ledger {\n    struct Entry {}\n}\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn test_generated_declaration_is_file_level_only_unindented_after_a_type_keyword() {
+        let line = "public struct Date : Comparable, Hashable, Equatable, Sendable {";
+        assert!(is_file_level_generated_declaration(line, 14));
+        // 名前の途中・字下げした行・型の宣言でない行は直下と言わない
+        assert!(!is_file_level_generated_declaration(line, 15));
+        assert!(!is_file_level_generated_declaration(
+            "  public struct Date {",
+            16
+        ));
+        assert!(!is_file_level_generated_declaration("extension Date {", 10));
+        assert!(!is_file_level_generated_declaration(
+            "public func Date() {",
+            12
+        ));
     }
 
     #[test]
