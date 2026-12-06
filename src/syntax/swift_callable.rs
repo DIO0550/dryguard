@@ -740,7 +740,8 @@ enum SwiftType {
     },
     /// `some P`。
     Opaque(Box<SwiftType>),
-    /// `any P`。
+    /// `any P`。**比較に残るのはメタタイプの基底の直下だけ**（`(any P).Type`）。それ以外の位置では
+    /// 読み終えた後に外す（[`SwiftType::without_plain_any`]）。
     Existential(Box<SwiftType>),
     /// `P & Q`。**並びは落とす**。
     Composition(BTreeSet<SwiftType>),
@@ -921,6 +922,63 @@ impl SwiftType {
         })
     }
 
+    /// メタタイプの基底の直下以外の `any` を外した型。**比較に使う形で、読み終えた後に 1 回だけ作る。**
+    ///
+    /// **Why**: `any X` は `X` がプロトコル（とその合成）のときしか書けず、そのプロトコルを
+    /// `any` 無しで書いた `X` は同じ existential を指す。外す向きにすれば、`X` がプロトコルかを
+    /// 知らなくてよい。**メタタイプの基底の直下だけは型が変わる**（`(any P).Type` は `P.Protocol`、
+    /// `P.Type` は `any P.Type`）ので残す。
+    ///
+    /// **Why not（読む時点で外す）**: 型引数の `any` はエイリアスへの当てはめでメタタイプの基底に
+    /// なりうる（`MetatypeOf<any P>` は `(any P).Type`）。当てはめの前に外すとそれが `P.Type` に化ける。
+    fn without_plain_any(self) -> Self {
+        let each = |wrapped: Box<Self>| Box::new(wrapped.without_plain_any());
+        match self {
+            Self::Parameter(_) | Self::Member(..) => self,
+            Self::Named(path) => Self::Named(
+                path.into_iter()
+                    .map(|(segment, arguments)| {
+                        let arguments = arguments.into_iter().map(Self::without_plain_any);
+                        (segment, arguments.collect())
+                    })
+                    .collect(),
+            ),
+            Self::Metatype(base) => Self::Metatype(Box::new(match *base {
+                Self::Existential(wrapped) => Self::Existential(each(wrapped)),
+                base => base.without_plain_any(),
+            })),
+            Self::Existential(wrapped) => wrapped.without_plain_any(),
+            Self::Optional(wrapped) => Self::Optional(each(wrapped)),
+            Self::ImplicitlyUnwrapped(wrapped) => Self::ImplicitlyUnwrapped(each(wrapped)),
+            Self::Array(element) => Self::Array(each(element)),
+            Self::Opaque(wrapped) => Self::Opaque(each(wrapped)),
+            Self::Dictionary(key, value) => Self::Dictionary(each(key), each(value)),
+            Self::Tuple(elements) => Self::Tuple(
+                elements
+                    .into_iter()
+                    .map(|(label, element)| (label, element.without_plain_any()))
+                    .collect(),
+            ),
+            Self::Function {
+                parameters,
+                effects,
+                value,
+            } => Self::Function {
+                parameters: parameters
+                    .into_iter()
+                    .map(|(modifiers, variadic, parameter)| {
+                        (modifiers, variadic, parameter.without_plain_any())
+                    })
+                    .collect(),
+                effects,
+                value: each(value),
+            },
+            Self::Composition(members) => {
+                Self::Composition(members.into_iter().map(Self::without_plain_any).collect())
+            }
+        }
+    }
+
     /// 型変数の番号を `renumber` で付け替えた型。**型が書かれた順に**呼ぶ（出現順で振り直すため）。
     ///
     /// **`P & Q` だけは書かれた順を持っていない**（並びを落として集合で持つ）ので、付け替える前の
@@ -1052,7 +1110,41 @@ impl SwiftCallable {
         callable.type_names = type_names;
         callable.refers_to_self = refers_to_self;
         callable.alias_failure = alias_failure;
-        Some(callable)
+        Some(callable.without_plain_any())
+    }
+
+    /// 比較に効く型すべてから、メタタイプの基底の直下以外の `any` を外した形
+    /// （[`SwiftType::without_plain_any`]）。エイリアスの当てはめと囲む型を足し終えた後に呼ぶ。
+    fn without_plain_any(self) -> Self {
+        Self {
+            parameters: self
+                .parameters
+                .into_iter()
+                .map(|parameter| SwiftParameter {
+                    value: parameter.value.without_plain_any(),
+                    ..parameter
+                })
+                .collect(),
+            value_type: self.value_type.without_plain_any(),
+            receiver: self.receiver.map(SwiftType::without_plain_any),
+            receiver_constraints: self
+                .receiver_constraints
+                .into_iter()
+                .map(|(left, relation, right)| (left, relation, right.without_plain_any()))
+                .collect(),
+            constraints: self
+                .constraints
+                .into_iter()
+                .map(|(left, relation, right)| {
+                    (
+                        left.without_plain_any(),
+                        relation,
+                        right.without_plain_any(),
+                    )
+                })
+                .collect(),
+            ..self
+        }
     }
 
     /// 比較に残る綴りに現れた型名。名前順。
@@ -2155,6 +2247,137 @@ mod tests {
             callable_of("func f(x: (any P.Type, Int).Type)"),
             callable_of("func f(x: (P.Type, Int).Type)")
         );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_a_protocol_with_its_any_spelling() {
+        let table = [("P", declared_at("P@declared"))];
+
+        assert_eq!(
+            resolved_callable_of("func f(value: any P) -> any P", &table),
+            resolved_callable_of("func f(value: P) -> P", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_a_composition_with_its_any_spelling() {
+        let table = [
+            ("P", declared_at("P@declared")),
+            ("AnyObject", standard_at("AnyObject@standard")),
+        ];
+
+        assert_eq!(
+            resolved_callable_of("func f(value: any AnyObject & P)", &table),
+            resolved_callable_of("func f(value: P & AnyObject)", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_any_inside_nested_positions() {
+        let table = [
+            ("P", declared_at("P@declared")),
+            ("Box", declared_at("Box@declared")),
+        ];
+
+        assert_eq!(
+            resolved_callable_of(
+                "func f(a: [any P], b: (any P)?, c: (any P) -> Void, d: Box<any P>, e: [String: any P])",
+                &table
+            ),
+            resolved_callable_of(
+                "func f(a: [P], b: P?, c: (P) -> Void, d: Box<P>, e: [String: P])",
+                &table
+            )
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_any_in_the_receiver_constraint() {
+        let table = [
+            ("P", declared_at("P@declared")),
+            ("Array", standard_at("Array@standard")),
+        ];
+        let method = |enclosing: &str| {
+            SwiftCallable::from_spelling(
+                "func f()",
+                &resolving(&table),
+                Some(&SwiftEnclosingType::new(enclosing)),
+            )
+            .expect("読める綴り")
+        };
+
+        assert_eq!(
+            method("Array where Element == any P"),
+            method("Array where Element == P")
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_keeps_any_directly_under_a_metatype_after_unifying_others() {
+        let table = [("P", declared_at("P@declared"))];
+
+        assert_ne!(
+            resolved_callable_of("func f(value: [(any P).Type])", &table),
+            resolved_callable_of("func f(value: [P.Type])", &table)
+        );
+        assert_eq!(
+            resolved_callable_of("func f(value: (any P)?.Type)", &table),
+            resolved_callable_of("func f(value: P?.Type)", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_keeps_any_given_to_a_metatype_alias() {
+        let table = [
+            (
+                "MetatypeOf",
+                opened_declaration("typealias MetatypeOf<T> = T.Type", &[]),
+            ),
+            ("P", declared_at("P@declared")),
+        ];
+
+        assert_ne!(
+            resolved_callable_of("func f(value: MetatypeOf<any P>)", &table),
+            resolved_callable_of("func f(value: P.Type)", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_does_not_unify_an_opaque_type_with_its_protocol() {
+        let table = [("P", declared_at("P@declared"))];
+
+        assert_ne!(
+            resolved_callable_of("func f(value: some P)", &table),
+            resolved_callable_of("func f(value: P)", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_any_in_a_constraint() {
+        let table = [("P", declared_at("P@declared"))];
+
+        assert_eq!(
+            resolved_callable_of("func f<T>(x: T) where T == any P", &table),
+            resolved_callable_of("func f<T>(x: T) where T == P", &table)
+        );
+    }
+
+    #[test]
+    fn test_from_spelling_unifies_any_in_the_receiver_type() {
+        let table = [
+            ("P", declared_at("P@declared")),
+            ("Array", standard_at("Array@standard")),
+        ];
+        let method = |enclosing: &str| {
+            SwiftCallable::from_spelling(
+                "init()",
+                &resolving(&table),
+                Some(&SwiftEnclosingType::new(enclosing)),
+            )
+            .expect("読める綴り")
+        };
+
+        assert_eq!(method("Array<any P>"), method("Array<P>"));
     }
 
     #[test]

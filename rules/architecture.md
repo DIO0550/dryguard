@@ -375,8 +375,7 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 `Swift.swiftinterface` で確認）。見分けるのは使用側の綴りではなく宣言の行で、生成インタフェースのファイルの先頭は数えない
 （利用者が宣言し直した `AnyObject` は当たらない）。`NSRange` = `_NSRange`・`PlaygroundQuickLook` = `_PlaygroundQuickLook` は
 右辺の型を利用者が直接書けるので、宣言の場所で比べると同じ型を重ならないと答える。
-**残る偽の断定**: `AnyObject` と `any AnyObject` は同じ型だが重ならない（`NotUnifiable`）。ほかのプロトコルの
-`P` と `any P` と同じ既存の欠陥（#592）。型引数の `any` は外せない（`MetatypeOf<any P>` は `(any P).Type`）ので、読む時点では落とさない。
+`AnyObject` と `any AnyObject` は、ほかのプロトコルの `P` と `any P` と同じく重なる（下の「Swift の `any` は…」）。
 `Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。循環は宣言の場所で
 `CyclicAlias`、32 段か展開した型が 4096 ノードを超えると `AliasExpansionLimit`（ノード数の上限は使用側で型引数を
 当てはめた結果にも当てる。`Couple<Couple<…>>` は段ごとに倍になる。使用位置の残りの深さを超える場合も同じ理由で返す。
@@ -399,7 +398,16 @@ definition を向ける。ツリー上の `user_type`・`metatype`・`bracket_qu
 外側のメタタイプの基底に直接書いた `any` は透過的な括弧を越えて保持する。`(any P.Type).Type` は `P.Type.Protocol` と重なり、
 `P.Type.Type` とは別の型になる（Swift 6.4.2 の `ObjectIdentifier` で確認）。
 バッククォート付きの ``Outer.`Type` `` は型名として辿る。
-エイリアスの右辺も同じ規則で読む。固定長配列の長さや値の型引数など、比較に残せない情報を含む型は測れないとする。
+エイリアスの右辺も同じ規則で読む。
+
+**Swift の `any` は、メタタイプの基底の直下にあるものだけを比較に残す。** `any X` は `X` がプロトコル（とその合成）の
+ときしか書けず、そのプロトコルを `any` 無しで書いた `X` は、メタタイプの基底の直下以外では同じ existential を指す。
+**外す向き**（`any P` → `P`）にすれば、`X` がプロトコルかを宣言から知らなくてよい。外すのは `SwiftCallable::from_spelling` が
+**エイリアスの当てはめと囲む型の読み取りを終えた後**（`SwiftType::without_plain_any`）で、読む時点では外さない —
+型引数の `any` は当てはめでメタタイプの基底になりうる（`MetatypeOf<any P>` は `(any P).Type`）。エイリアスの右辺（`SwiftOpenedType`）も
+`any` を持ったままキャッシュする。`some P` は別の型なので残す。
+
+固定長配列の長さや値の型引数など、比較に残せない情報を含む型は測れないとする。
 型を読むときは深さを 64 層までに制限し、括弧とメタタイプ・Optional の接尾辞の層を組み立てる前に確保する。
 `.Protocol` は existential 型を包む可能性があるので 2 層を確保する。型エイリアスも、展開結果を組み立てる前に使用位置に残る深さに
 収まるかを確認する。
