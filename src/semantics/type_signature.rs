@@ -18,9 +18,9 @@ use std::num::NonZeroUsize;
 
 use crate::lsp::{ClientError, HoverOutcome, Session, SignatureText, SourceDocument};
 use crate::semantics::resolved_type::{
-    ResolvedTypes, RustDeclarationCache, SwiftDeclarationCache, TracedTypeNames, TypeDeclaration,
-    UnopenedReason, java_traced_type_names_of, rust_traced_type_names_of, swift_alias_reason_of,
-    swift_traced_type_names_of,
+    QualifiedTypeDeclaration, ResolvedTypes, RustDeclarationCache, SwiftDeclarationCache,
+    TracedTypeNames, TypeDeclaration, UnopenedReason, UnopenedTypeName, java_traced_type_names_of,
+    rust_traced_type_names_of, swift_alias_reason_of, swift_traced_type_names_of,
 };
 use crate::source_position::SourcePosition;
 use crate::syntax::chunk::{AnnotatedPositions, OverloadDeclaration, TypeAnnotation};
@@ -486,6 +486,7 @@ pub(crate) fn swift_normalized_outcome_of(
     TypeSignatureOutcome::Normalized(OverloadSet::of_one(TypeSignature {
         chunk_type: ComparedChunkType::Swift(callable),
         declarations: Vec::new(),
+        qualified_types: Vec::new(),
     }))
 }
 
@@ -566,10 +567,23 @@ pub(crate) fn java_normalized_outcome_of(
         };
     }
 
+    // jdtls はメソッドの綴りの型名を単純名で返す（`java.sql.Date` も `Date`）。綴りで引くと、
+    // 単純名で書いた型の記録が、修飾名で書いた別の型の出現にも乗る（偽陽性）
+    if type_names
+        .iter()
+        .any(|name| is_shared_with_qualified_spelling(name, traced))
+    {
+        return TypeSignatureOutcome::UntracedTypeName {
+            reason: UntracedReason::NoTracedRecord,
+        };
+    }
+
     let declarations = declarations_named_in(type_names, traced.declared());
+    let qualified_types = qualified_types_named_in(type_names, traced.qualified());
     TypeSignatureOutcome::Normalized(OverloadSet::of_one(TypeSignature {
         chunk_type: ComparedChunkType::Java(callable),
         declarations,
+        qualified_types,
     }))
 }
 
@@ -637,6 +651,7 @@ fn rust_normalized_in_impl(
     TypeSignatureOutcome::Normalized(OverloadSet::of_one(TypeSignature {
         chunk_type: ComparedChunkType::Rust(callable),
         declarations,
+        qualified_types: Vec::new(),
     }))
 }
 
@@ -836,10 +851,14 @@ fn is_traced(name: &str, traced: &TracedTypeNames) -> bool {
         .declared()
         .iter()
         .any(|declaration| declaration.name() == name);
+    let qualified = traced
+        .qualified()
+        .iter()
+        .any(|declaration| declaration.name() == name);
     let opened = traced.resolved().resolved_of(name).is_some();
     let unopened = traced.unopened_reason_of(name).is_some();
 
-    declared || opened || unopened
+    declared || qualified || opened || unopened
 }
 
 /// アクセサが読む側か書く側か。
@@ -1160,6 +1179,12 @@ pub struct TypeSignature {
     /// **並びを名前で固定する。** サーバが答えた順のままだと、同じ 2 つが尋ねた順で
     /// 等しくなったりならなかったりする。
     declarations: Vec<TypeDeclaration>,
+    /// 綴りに残った型名のうち、宣言の場所が無く完全修飾名で同定したもの。**名前順**。
+    /// **Java だけが持つ。** jdtls は JDK・依存ライブラリのソースの無い型に definition を答えない。
+    ///
+    /// **[`TypeSignature::declarations`] と混ぜない。** 場所まで辿れた型と、名前でしか言えない型を
+    /// 構造の上で区別しておく（`rules/naming.md` の `traced type name`）。
+    qualified_types: Vec<QualifiedTypeDeclaration>,
 }
 
 /// 比べるチャンクの型。**読んだ言語ごとに、持つ形が違う。**
@@ -1258,6 +1283,7 @@ impl NormalizedSignature {
         let signature = TypeSignature {
             chunk_type: ComparedChunkType::TypeScript(read.normalized()?),
             declarations: declarations_named_in(&remaining_type_names, traced.declared()),
+            qualified_types: Vec::new(),
         };
 
         Some(Self {
@@ -1371,6 +1397,53 @@ fn traceable_names_only(names: BTreeSet<String>) -> BTreeSet<String> {
 ///
 /// **並びを宣言の側に任せない**（型名が書かれた順のままだと、同じ 2 つが並びの違いで
 /// 等しくなくなる余地が残る）。
+/// Java の型名の区切り（`java.sql.Date` / `Map.Entry`）。
+const JAVA_SEGMENT_SEPARATOR: char = '.';
+
+/// `names` に含まれる名前の、完全修飾名で同定した記録。並びは `names` の順（名前順）。
+///
+/// [`declarations_named_in`] と同じく、比較に残らない名前の同定は答えを変えない。
+fn qualified_types_named_in(
+    names: &BTreeSet<String>,
+    qualified: &[QualifiedTypeDeclaration],
+) -> Vec<QualifiedTypeDeclaration> {
+    names
+        .iter()
+        .filter_map(|name| {
+            qualified
+                .iter()
+                .find(|declaration| declaration.name() == name.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
+/// 比較に残る名前 `name` と同じ末尾を持つ、修飾名で書いた別の型名の記録があるか。
+///
+/// **記録の名前はソースに書かれた綴り**（`java.sql.Date`）で、比較に残る名前は hover の綴り
+/// （`Date`）。jdtls 1.63.0 のメソッドの hover は修飾名で書いた型も単純名で綴るので（#517 で実測）、
+/// 末尾が同じ記録が別にあれば、`name` の出現がどちらを指すかを言えない。
+fn is_shared_with_qualified_spelling(name: &str, traced: &TracedTypeNames) -> bool {
+    let mut recorded_names = traced
+        .declared()
+        .iter()
+        .map(TypeDeclaration::name)
+        .chain(
+            traced
+                .qualified()
+                .iter()
+                .map(QualifiedTypeDeclaration::name),
+        )
+        .chain(traced.unopened().iter().map(UnopenedTypeName::name));
+    recorded_names.any(|recorded| {
+        let qualified_spelling = recorded != name;
+        let same_last_segment = recorded
+            .rsplit_once(JAVA_SEGMENT_SEPARATOR)
+            .is_some_and(|(_, last)| last == name);
+        qualified_spelling && same_last_segment
+    })
+}
+
 fn declarations_named_in(
     names: &BTreeSet<String>,
     declarations: &[TypeDeclaration],
@@ -1808,7 +1881,10 @@ impl<'text> SplitSignature<'text> {
 mod tests {
     use super::*;
 
-    use crate::semantics::resolved_type::{UnopenedTypeName, is_swift_standard_library_site};
+    use crate::semantics::resolved_type::{
+        QualifiedTypeDeclaration, UnopenedTypeName, is_swift_standard_library_site,
+    };
+    use crate::syntax::java_qualified_name::JavaQualifiedTypeName;
     use crate::syntax::swift_callable::{SwiftAliasSource, SwiftTypeResolution};
     use crate::test_support::{declaration_site, overload_count, signature_text};
 
@@ -4653,6 +4729,138 @@ mod tests {
                 &signature_text("int shop.Total.f(int x)"),
                 &TracedTypeNames::default(),
                 Some(&JavaEnclosingType::new("Total", false))
+            ),
+            TypeSignatureOutcome::UntracedTypeName {
+                reason: UntracedReason::NoTracedRecord
+            }
+        );
+    }
+
+    /// 書いた名前を、jdtls の hover が返した完全修飾名で同定した記録。
+    fn qualified(name: &str, qualified_name: &str) -> QualifiedTypeDeclaration {
+        let Some(qualified_name) = JavaQualifiedTypeName::from_hover(qualified_name, name) else {
+            panic!("テストが渡す完全修飾名は読める: {qualified_name}");
+        };
+        QualifiedTypeDeclaration::new(name.to_owned(), qualified_name)
+    }
+
+    fn java_qualified(declarations: Vec<QualifiedTypeDeclaration>) -> TracedTypeNames {
+        TracedTypeNames::default().with_qualified(declarations)
+    }
+
+    #[test]
+    fn test_java_methods_taking_the_same_jdk_types_are_unifiable() {
+        let traced = java_qualified(vec![
+            qualified("List", "java.util.List"),
+            qualified("Integer", "java.lang.Integer"),
+            qualified("String", "java.lang.String"),
+        ]);
+
+        assert!(
+            java_signature(
+                "int shop.Total.count(List<Integer> items, String label)",
+                &traced
+            )
+            .is_unifiable_with(&java_signature(
+                "int shop.Total.tally(List<Integer> values, String name)",
+                &traced
+            ))
+        );
+    }
+
+    #[test]
+    fn test_java_same_simple_name_from_different_packages_is_not_unifiable() {
+        let util = java_qualified(vec![qualified("List", "java.util.List")]);
+        let awt = java_qualified(vec![qualified("List", "java.awt.List")]);
+
+        let sized = java_signature("int shop.Total.sized(List items)", &util);
+        assert!(
+            !sized.is_unifiable_with(&java_signature("int shop.Total.sized(List items)", &awt))
+        );
+        assert!(sized.is_unifiable_with(&java_signature("int shop.Total.width(List rows)", &util)));
+    }
+
+    #[test]
+    fn test_java_qualified_name_and_declaration_site_are_not_unifiable() {
+        // 利用者が `java.util` 以外に宣言した `List` と、JDK の `List`
+        let declared_list = TracedTypeNames::new(
+            vec![declared("List", "/repo/src/main/java/shop/List.java", 3)],
+            Vec::new(),
+        );
+        let jdk_list = java_qualified(vec![qualified("List", "java.util.List")]);
+
+        assert!(
+            !java_signature("int shop.Total.sized(List items)", &declared_list).is_unifiable_with(
+                &java_signature("int shop.Total.sized(List items)", &jdk_list)
+            )
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_absent_from_the_spelling_does_not_count() {
+        // 比較に残らない名前の同定は、答えを変えない
+        let with_set = java_qualified(vec![
+            qualified("List", "java.util.List"),
+            qualified("Set", "java.util.Set"),
+        ]);
+        let without_set = java_qualified(vec![qualified("List", "java.util.List")]);
+
+        assert!(
+            java_signature("int shop.Total.sized(List items)", &with_set).is_unifiable_with(
+                &java_signature("int shop.Total.sized(List items)", &without_set)
+            )
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_is_traced() {
+        assert!(matches!(
+            java_normalized_outcome_of(
+                &signature_text("int shop.Total.sized(List items)"),
+                &java_qualified(vec![qualified("List", "java.util.List")]),
+                Some(&JavaEnclosingType::new("Total", true))
+            ),
+            TypeSignatureOutcome::Normalized(_)
+        ));
+    }
+
+    #[test]
+    fn test_java_simple_name_shared_with_a_name_written_qualified_is_untraced() {
+        // jdtls はメソッドの綴りの型名を単純名で返す（`java.sql.Date` も `Date`）。
+        // 綴りで引くと、単純名で書いた `java.util.Date` の同定が両方の出現に乗る
+        let traced = java_qualified(vec![
+            qualified("Date", "java.util.Date"),
+            qualified("java.sql.Date", "java.sql.Date"),
+        ]);
+
+        assert_eq!(
+            java_normalized_outcome_of(
+                &signature_text("int shop.Total.between(Date from, Date to)"),
+                &traced,
+                Some(&JavaEnclosingType::new("Total", true))
+            ),
+            TypeSignatureOutcome::UntracedTypeName {
+                reason: UntracedReason::NoTracedRecord
+            }
+        );
+    }
+
+    #[test]
+    fn test_java_simple_name_shared_with_a_declaration_written_qualified_is_untraced() {
+        // 宣言の場所で辿った利用者の型も、hover の綴りでは同じ単純名になる
+        let traced = TracedTypeNames::new(
+            vec![
+                declared("Money", "/repo/src/main/java/shop/Money.java", 3),
+                declared("bank.Money", "/repo/src/main/java/bank/Money.java", 3),
+            ],
+            Vec::new(),
+        );
+
+        assert_eq!(
+            java_normalized_outcome_of(
+                &signature_text("int shop.Total.f(Money a, Money b)"),
+                &traced,
+                Some(&JavaEnclosingType::new("Total", true))
             ),
             TypeSignatureOutcome::UntracedTypeName {
                 reason: UntracedReason::NoTracedRecord

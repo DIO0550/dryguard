@@ -423,9 +423,17 @@ Swift の JSON では空の definition を `no-definition-site` で表す。
 
 **Java の型名は definition で辿り、宣言の場所でそのまま比べる。** jdtls 1.63.0 の typeDefinition は
 結果を持たない応答を返すので definition を尋ねる（`semantics::resolved_type` の
-`java_traced_type_names_of`）。Java にエイリアスは無いので開く段は無い。**JDK の型は辿れない** —
-jdtls は `List` の位置の definition に空を返し（#394 で実測）、その型名は `NoJavaDefinitionSite` で
-「測れない」に倒れる（Rust の rust-src の案内を出さないよう `NoDefinitionSite` と分ける）。
+`java_traced_type_names_of`）。Java にエイリアスは無いので開く段は無い。**ソースの無い型（JDK・依存ライブラリ）は
+完全修飾名で同定する** — jdtls は `List` の位置の definition に空を返すが（#394 で実測）、同じ位置の hover には
+`java.util.List<Integer>` の形で完全修飾名を返す（#517 で実測）。hover を尋ねるのは definition が空だった型名だけで、
+場所の返った型は名前で比べない（別々のプロジェクトの同じ完全修飾名を同じ型と答える）。読むのは
+`syntax::java_qualified_name::JavaQualifiedTypeName` で、区切りが 2 つに届かない（型変数・パッケージの位置）・
+書いた名前の区切りの並びが末尾に一致しない綴りは読まない（`Map.Entry` の `Map` の位置は `java.util.Map` を返す）。
+同定した型は宣言の場所と別の集合（`TypeSignature` の `qualified_types`）に持つ。読めなければ `NoJavaDefinitionSite` で
+「測れない」に倒れる（解決できない型名の hover は空。Rust の rust-src の案内を出さないよう `NoDefinitionSite` と分ける）。
+残る緩みは、版の違う同じ完全修飾名のライブラリを区別できないこと。**メソッドの hover は型名を単純名で綴る**
+（`java.sql.Date` も `Date`）ので、比較に残る単純名と同じ末尾を、修飾名で書いた別の型名の記録が持てば
+「尋ねていない」に倒す（`semantics::type_signature` の `is_shared_with_qualified_spelling`）。
 hover は `static` を綴らないので、インスタンスメソッドのレシーバとコンストラクタの値の型は
 `syntax::chunk` が運ぶ直接囲む型の名前で足す（`Chunk::java_enclosing_type`）。囲む型を名前で
 言えないメンバー（匿名クラス・enum 定数の本体）は hover を送らずに `NoSignatureReader` にする。

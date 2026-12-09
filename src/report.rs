@@ -542,7 +542,7 @@ fn unopened_text_of(reason: UnopenedReason) -> &'static str {
             "測れない (比較に残る型名を開けない: sourcekit-lsp が definition に宣言の場所を答えない)"
         }
         UnopenedReason::NoJavaDefinitionSite => {
-            "測れない (比較に残る型名を開けない: jdtls が definition に宣言の場所を答えない。JDK の型にはまだ答えられない)"
+            "測れない (比較に残る型名を開けない: jdtls が definition に宣言の場所を答えず、hover の完全修飾名も読めない)"
         }
         UnopenedReason::UnreadableTypeDefinition => {
             "測れない (比較に残る型名を開けない: typeDefinition の応答を読めない)"

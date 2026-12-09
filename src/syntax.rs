@@ -33,6 +33,7 @@
 pub mod chunk;
 pub mod import;
 pub(crate) mod java_callable;
+pub(crate) mod java_qualified_name;
 pub mod leaf_divergence;
 pub mod line_range;
 pub mod module_distance;
