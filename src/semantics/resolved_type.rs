@@ -90,17 +90,17 @@ impl TypeDeclaration {
 ///
 /// **[`TypeDeclaration`] と別の型で持つ。** あちらは宣言の場所を必ず持ち、場所から宣言側の
 /// ファイルを開かせる経路（`pipeline`・Rust と Swift のエイリアスの展開）がそれに頼っている。
-/// 完全修飾名は**場所を持たない型**（JDK・依存ライブラリのソースの無い型）の同定で、
+/// 完全修飾名は**場所を持たない型**（JDK の `java` パッケージの型）の同定で、
 /// 同じ集合に入れると、その経路に完全修飾名では起きない枝が生える
 /// (`rules/coding.md`「不正な状態を型で表現できなくする」)。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QualifiedTypeDeclaration {
+pub(crate) struct QualifiedTypeName {
     name: String,
     qualified_name: JavaQualifiedTypeName,
 }
 
-impl QualifiedTypeDeclaration {
-    /// ソースに書かれた型名と、それを同定した完全修飾名から作る。
+impl QualifiedTypeName {
+    /// 型名の綴りと、それを同定した完全修飾名から作る。
     pub(crate) fn new(name: String, qualified_name: JavaQualifiedTypeName) -> Self {
         Self {
             name,
@@ -108,9 +108,15 @@ impl QualifiedTypeDeclaration {
         }
     }
 
-    /// ソースに書かれた型名の綴り。
-    pub fn name(&self) -> &str {
+    /// 型名の綴り。尋ねた側ではソースに書かれた綴り（`java.util.List`）、比べる側では
+    /// hover の綴りに残った名前（`List`）。
+    pub(crate) fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 同定した完全修飾名。
+    pub(crate) fn qualified_name(&self) -> &JavaQualifiedTypeName {
+        &self.qualified_name
     }
 }
 
@@ -203,12 +209,14 @@ pub enum UnopenedReason {
     NoDefinitionSite,
     /// sourcekit-lsp が definition に宣言の場所を答えなかった。
     NoSwiftDefinitionSite,
-    /// jdtls が definition に宣言の場所を答えず、同じ位置の hover の完全修飾名も読めなかった。
+    /// jdtls が definition に宣言の場所を答えず、同じ位置の hover から JDK の `java` パッケージの
+    /// 完全修飾名も読めなかった。
     ///
     /// **[`UnopenedReason::NoDefinitionSite`] と分ける。** jdtls 1.63.0 はソースの無い型
-    /// （JDK・依存ライブラリ）の位置に空を返し（#394 / #517 で実測）、その型は hover の
-    /// 完全修飾名で同定する。ここに残るのは解決できなかった型名（hover も空）などで、
-    /// 利用者が入れれば済むもの（rust-src）が無いので、Rust の案内を Java の利用者に出さない。
+    /// （JDK・依存ライブラリ）の位置に空を返す（#394 / #517 で実測）。JDK の `java` パッケージの
+    /// 型は hover の完全修飾名で同定するので、ここに残るのは依存ライブラリの型と解決できなかった
+    /// 型名（hover も空）など。利用者が入れれば済むもの（rust-src）が無いので、Rust の案内を
+    /// Java の利用者に出さない。
     NoJavaDefinitionSite,
     /// typeDefinition の宣言の場所は返ったが、パスとして読めない URI だった。
     UnreadableTypeDefinition,
@@ -220,6 +228,12 @@ pub enum UnopenedReason {
     NoSpellingAtDeclaration,
     /// 宣言の位置の hover の応答を `lsp` が読めなかった。
     UnreadableDeclarationHover,
+    /// Java の型名の位置の hover の応答を `lsp` が読めなかった。jdtls が definition に空を返した型名を、
+    /// 完全修飾名で同定するために尋ねたもの。
+    ///
+    /// **[`UnopenedReason::UnreadableDeclarationHover`] と分ける。** 尋ねた位置が宣言ではなく
+    /// 使用側の型名なので、同じ文で出すと利用者が見る先を取り違える。
+    UnreadableTypeNameHover,
     /// 尋ねるたびにサーバが作業を始めるので、宣言の位置の hover・definition・
     /// implementation のどれかの答えが落ち着かなかった。
     ///
@@ -320,7 +334,7 @@ impl UnopenedTypeName {
 pub struct TracedTypeNames {
     declared: Vec<TypeDeclaration>,
     /// 宣言の場所が無く、完全修飾名で同定した型名（Java だけ）。
-    qualified: Vec<QualifiedTypeDeclaration>,
+    qualified: Vec<QualifiedTypeName>,
     resolved: ResolvedTypes,
     unopened: Vec<UnopenedTypeName>,
 }
@@ -337,7 +351,7 @@ impl TracedTypeNames {
     }
 
     /// 完全修飾名で同定した型名を足す。
-    pub(crate) fn with_qualified(mut self, qualified: Vec<QualifiedTypeDeclaration>) -> Self {
+    pub(crate) fn with_qualified(mut self, qualified: Vec<QualifiedTypeName>) -> Self {
         self.qualified.extend(qualified);
         self
     }
@@ -359,7 +373,7 @@ impl TracedTypeNames {
     }
 
     /// 完全修飾名で同定した型名。
-    pub fn qualified(&self) -> &[QualifiedTypeDeclaration] {
+    pub(crate) fn qualified(&self) -> &[QualifiedTypeName] {
         &self.qualified
     }
 
@@ -1088,15 +1102,15 @@ fn is_swift_alias_spelling(text: &str) -> bool {
 /// **definition で辿る。** jdtls 1.63.0 の typeDefinition は型名の位置にも結果を持たない応答を
 /// 返す（#394 で実測）。**Java にエイリアスは無い**ので、辿った宣言の場所でそのまま比べる。
 ///
-/// **ソースの無い型（JDK・依存ライブラリ）は完全修飾名で同定する。** jdtls はその位置の
+/// **JDK の `java` パッケージの型は完全修飾名で同定する。** jdtls はソースの無い型の位置の
 /// definition に空を返すが、同じ位置の hover には `java.util.Map<String, Total>` の形で
-/// 完全修飾名を返す（#517 で実測）。1 つのセッションのクラスパスでは、同じ完全修飾名は
-/// 同じクラスを指す。hover を尋ねるのは **definition が空だった型名だけ** — 場所が返った型を
-/// 名前で比べると、別々のプロジェクトの同じ完全修飾名を同じ型と答える。
+/// 完全修飾名を返す（#517 で実測）。hover を尋ねるのは **definition が空だった型名だけ** —
+/// 場所が返った型を名前で比べると、別々のプロジェクトの同じ完全修飾名を同じ型と答える。
+/// `java` パッケージに限る理由は `syntax::java_qualified_name` の module doc。
 ///
-/// 完全修飾名も読めなければ [`UnopenedReason::NoJavaDefinitionSite`] で「測れない」に倒れる
-/// （解決できなかった型名の hover は空。#517 で実測）。綴りのまま比べると、宣言の場所が
-/// 付かないまま綴りが一致して単一化可能に出る。
+/// 完全修飾名を読めなければ [`UnopenedReason::NoJavaDefinitionSite`] で「測れない」に倒れる
+/// （依存ライブラリの型・解決できなかった型名。後者の hover は空。#517 で実測）。
+/// 綴りのまま比べると、宣言の場所が付かないまま綴りが一致して単一化可能に出る。
 ///
 /// **答えをキャッシュしない。** hover を送る位置はチャンクの引数・戻り値の型名ごとに違う。
 /// 同じクラスのメソッドすべてで同じ位置になるのは囲む型の名前だが、それはソースのある型なので
@@ -1130,10 +1144,8 @@ pub(crate) fn java_traced_type_names_of(
         }
         let hover = session.hover(document, reference.position())?;
         match java_qualified_name_of(&hover, &name) {
-            Some(qualified_name) => {
-                qualified.push(QualifiedTypeDeclaration::new(name, qualified_name))
-            }
-            None => unopened.push(UnopenedTypeName::new(name, java_reason_of(reason))),
+            Ok(qualified_name) => qualified.push(QualifiedTypeName::new(name, qualified_name)),
+            Err(reason) => unopened.push(UnopenedTypeName::new(name, reason)),
         }
     }
 
@@ -1142,15 +1154,22 @@ pub(crate) fn java_traced_type_names_of(
 
 /// 型名の位置の hover が答えた完全修飾名。`written` はソースに書かれたその型名。
 ///
-/// 綴りが返らなかった（答えない・読めない・サーバが作業中・hover を提供しない）か、
-/// 綴りを完全修飾名として読めなければ `None`。
-fn java_qualified_name_of(hover: &HoverOutcome, written: &str) -> Option<JavaQualifiedTypeName> {
+/// # Errors
+///
+/// 答えが空か、綴りを完全修飾名として読めなければ [`UnopenedReason::NoJavaDefinitionSite`]。
+/// サーバが作業中・hover を提供しない・応答を読めないときは、それぞれの理由
+/// （利用者が次にすること — 走らせ直す / サーバを替える — が違うので畳まない）。
+fn java_qualified_name_of(
+    hover: &HoverOutcome,
+    written: &str,
+) -> Result<JavaQualifiedTypeName, UnopenedReason> {
     match hover {
-        HoverOutcome::Answered(text) => JavaQualifiedTypeName::from_hover(text.as_str(), written),
-        HoverOutcome::NoAnswer
-        | HoverOutcome::Unreadable
-        | HoverOutcome::ServerStillWorking
-        | HoverOutcome::NotSupported => None,
+        HoverOutcome::Answered(text) => JavaQualifiedTypeName::from_hover(text.as_str(), written)
+            .ok_or(UnopenedReason::NoJavaDefinitionSite),
+        HoverOutcome::NoAnswer => Err(UnopenedReason::NoJavaDefinitionSite),
+        HoverOutcome::Unreadable => Err(UnopenedReason::UnreadableTypeNameHover),
+        HoverOutcome::ServerStillWorking => Err(UnopenedReason::ServerStillWorking),
+        HoverOutcome::NotSupported => Err(UnopenedReason::HoverNotProvided),
     }
 }
 
@@ -2477,6 +2496,67 @@ fn declared_type_of(declared: &str) -> DeclaredAlias {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn answered(text: &str) -> HoverOutcome {
+        let Some(text) = SignatureText::new(text.to_owned()) else {
+            panic!("テストが渡す綴りは空でない: {text}");
+        };
+        HoverOutcome::Answered(text)
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_an_answered_hover_is_the_qualified_name() {
+        let Ok(name) = java_qualified_name_of(&answered("java.util.List<Integer>"), "List") else {
+            panic!("完全修飾名の綴りは読める");
+        };
+        assert_eq!(
+            Some(name),
+            JavaQualifiedTypeName::from_hover("java.util.List", "List")
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_a_hover_without_a_qualified_name_has_no_definition_site() {
+        // 型変数・パッケージの無い型は単純名で返る
+        assert_eq!(
+            java_qualified_name_of(&answered("T"), "T"),
+            Err(UnopenedReason::NoJavaDefinitionSite)
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_no_answer_has_no_definition_site() {
+        // 解決できない型名には、jdtls は空の hover を返す
+        assert_eq!(
+            java_qualified_name_of(&HoverOutcome::NoAnswer, "Undefined"),
+            Err(UnopenedReason::NoJavaDefinitionSite)
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_a_working_server_is_server_still_working() {
+        // 走らせ直せば測れることを、理由で出す
+        assert_eq!(
+            java_qualified_name_of(&HoverOutcome::ServerStillWorking, "List"),
+            Err(UnopenedReason::ServerStillWorking)
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_a_server_without_hover_is_hover_not_provided() {
+        assert_eq!(
+            java_qualified_name_of(&HoverOutcome::NotSupported, "List"),
+            Err(UnopenedReason::HoverNotProvided)
+        );
+    }
+
+    #[test]
+    fn test_java_qualified_name_of_an_unreadable_hover_is_unreadable_type_name_hover() {
+        assert_eq!(
+            java_qualified_name_of(&HoverOutcome::Unreadable, "List"),
+            Err(UnopenedReason::UnreadableTypeNameHover)
+        );
+    }
 
     /// 宣言の場所を 1 度だけ答え、2 度目からは `null` を返す、sourcekit-lsp のフェイク。
     ///

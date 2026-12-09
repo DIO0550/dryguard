@@ -4,6 +4,11 @@
 //! hover には `java.util.Map<String, Total>` の形で完全修飾名を返す（#517 で実測）。
 //! 宣言の場所の代わりに、この名前で型を同定する。
 //!
+//! **同定するのは `java` パッケージの型だけ。** `java` で始まるパッケージは JDK 以外の
+//! クラスローダが拒むので、同じ完全修飾名は 1 つのクラスを指す。依存ライブラリの型
+//! （`com.google.gson.Gson`）も definition は空で hover は完全修飾名を返すが、別々の
+//! プロジェクトが同じ完全修飾名で版の違う jar を使えるので、名前では同じ型と言えない。
+//!
 //! **LSP を知らない。** 綴りを受け取って名前を返すだけなので、`semantics` へ依存しない
 //! （`rules/architecture.md`「依存方向のルール」）。
 
@@ -13,6 +18,9 @@ const SEGMENT_SEPARATOR: char = '.';
 /// 型引数の始まりと終わり。
 const TYPE_ARGUMENTS_START: char = '<';
 const TYPE_ARGUMENTS_END: char = '>';
+
+/// 同定する型のパッケージの先頭の区切り。
+const JDK_ROOT_PACKAGE: &str = "java";
 
 /// 完全修飾名に要る区切りの数の下限。パッケージ 1 つと型の名前。
 ///
@@ -35,12 +43,13 @@ impl JavaQualifiedTypeName {
     ///
     /// `written` はソースに書かれた綴り（`Map.Entry` / `java.util.List`）。
     ///
-    /// 綴りが `<区切りの名前>` か `<区切りの名前><型引数>` の形でない、区切りが 2 つに届かない、
-    /// 区切りが Java の識別子でない、末尾の区切りの並びが `written` の区切りの並びと違うときは `None`。
+    /// 綴りが `<区切りの名前>` か `<区切りの名前><型引数>` の形でない（型引数の括弧が
+    /// 末尾で閉じない）、区切りが 2 つに届かない、区切りが Java の識別子でない、`java` パッケージの
+    /// 型でない、末尾の区切りの並びが `written` の区切りの並びと違うときは `None`。
     pub(crate) fn from_hover(hover: &str, written: &str) -> Option<Self> {
         let hover = hover.trim();
         let name = match hover.split_once(TYPE_ARGUMENTS_START) {
-            Some((name, _)) if hover.ends_with(TYPE_ARGUMENTS_END) => name,
+            Some((name, arguments)) if closes_at_the_end(arguments) => name,
             Some(_) => return None,
             None => hover,
         };
@@ -50,12 +59,44 @@ impl JavaQualifiedTypeName {
         if !qualified || !segments.iter().all(|segment| is_identifier(segment)) {
             return None;
         }
-        let written_segments = written.split(SEGMENT_SEPARATOR).collect::<Vec<_>>();
-        if !segments.ends_with(&written_segments) {
+        if segments.first() != Some(&JDK_ROOT_PACKAGE) {
+            return None;
+        }
+        if !ends_with_segments(name, written) {
             return None;
         }
         Some(Self(name.to_owned()))
     }
+}
+
+/// 最初の `<` より後ろの綴り `arguments` で、開いた型引数が最後の文字でちょうど閉じるか。
+///
+/// **末尾が `>` かだけでは見ない。** `java.util.List<String>>` や
+/// `java.util.List<String> trailing>` も末尾は `>` で、壊れた綴りを同定に使うことになる。
+fn closes_at_the_end(arguments: &str) -> bool {
+    let mut depth: usize = 1;
+    let mut chars = arguments.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            TYPE_ARGUMENTS_START => depth += 1,
+            TYPE_ARGUMENTS_END => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 {
+            return chars.next().is_none();
+        }
+    }
+    false
+}
+
+/// `spelling` の区切りの並びが、`tail` の区切りの並びで終わるか（`java.util.Map.Entry` は
+/// `Map.Entry` で終わり、`java.util.Foo.Entry` は終わらない）。
+///
+/// **文字列の末尾では比べない。** `java.util.ArrayList` は文字列としては `List` で終わる。
+pub(crate) fn ends_with_segments(spelling: &str, tail: &str) -> bool {
+    let segments = spelling.split(SEGMENT_SEPARATOR).collect::<Vec<_>>();
+    let tail_segments = tail.split(SEGMENT_SEPARATOR).collect::<Vec<_>>();
+    segments.ends_with(&tail_segments)
 }
 
 /// Java の識別子か。先頭は数字でない。
@@ -131,6 +172,12 @@ mod tests {
     }
 
     #[test]
+    fn test_from_hover_rejects_a_name_merely_ending_in_the_written_text() {
+        // 文字列の末尾で比べると、`List` と書いた型を `java.util.ArrayList` と同定する
+        assert_eq!(qualified("java.util.ArrayList", "List"), None);
+    }
+
+    #[test]
     fn test_from_hover_rejects_a_name_without_a_package() {
         // 型変数・パッケージの無い型は単純名で返る。単純名どうしは別の型でも同じ綴りになる
         assert_eq!(qualified("T", "T"), None);
@@ -158,6 +205,36 @@ mod tests {
     #[test]
     fn test_from_hover_rejects_text_after_the_type_arguments() {
         assert_eq!(qualified("java.util.List<String> items", "List"), None);
+    }
+
+    #[test]
+    fn test_from_hover_reads_nested_type_arguments() {
+        assert_eq!(
+            qualified("java.util.Map<String, java.util.List<Integer>>", "Map"),
+            Some("java.util.Map".to_owned())
+        );
+    }
+
+    #[test]
+    fn test_from_hover_rejects_type_arguments_closed_too_many_times() {
+        assert_eq!(qualified("java.util.List<String>>", "List"), None);
+    }
+
+    #[test]
+    fn test_from_hover_rejects_text_between_closed_type_arguments_and_the_end() {
+        assert_eq!(qualified("java.util.List<String> trailing>", "List"), None);
+    }
+
+    #[test]
+    fn test_from_hover_rejects_a_type_outside_the_java_packages() {
+        // 依存ライブラリの型は、別々のプロジェクトが同じ完全修飾名で別の版を使える
+        assert_eq!(qualified("com.google.gson.Gson", "Gson"), None);
+    }
+
+    #[test]
+    fn test_from_hover_rejects_a_user_type_named_like_a_java_package() {
+        // `javax` は JDK 以外のライブラリも使える。`java` で始まる別の名前も入らない
+        assert_eq!(qualified("javax.servlet.Servlet", "Servlet"), None);
     }
 
     #[test]
