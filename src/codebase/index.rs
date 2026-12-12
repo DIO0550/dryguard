@@ -9,7 +9,7 @@
 //! プロセスを要らない関数に切ってある（`codebase::diff` と同じ形）。
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -17,6 +17,7 @@ use std::thread;
 use super::SourceLanguage;
 use super::diff::{DiffError, git_output_of, path_of};
 use super::is_excluded_name;
+use crate::syntax::swift_package::{MANIFEST_FILE_NAME, is_versioned_manifest_name};
 use crate::syntax::tree::Grammar;
 
 /// 通常のファイルの mode。シンボリックリンク（`120000`）とサブモジュール（`160000`）は読まない。
@@ -30,6 +31,9 @@ const MERGED_STAGE: &str = "0";
 /// 読み解けなかった出力のうち、エラーに持たせる長さの上限（バイト）。
 const UNREADABLE_EXCERPT_LENGTH: usize = 80;
 
+/// 作業ツリーとの比較で一度に読み込むバイト数。
+const READ_CHUNK_BYTES: usize = 8 * 1024;
+
 /// index にある走査対象のファイルと、その中身。
 ///
 /// キーのパスは [`IndexSources::of`] に渡した根に index の相対パスをつないだもの。
@@ -37,6 +41,45 @@ const UNREADABLE_EXCERPT_LENGTH: usize = 80;
 #[derive(Debug, Default)]
 pub struct IndexSources {
     files: BTreeMap<PathBuf, Vec<u8>>,
+    /// 通常の Package.swift のパスから、同じディレクトリの版別マニフェストだけを引く。
+    versioned_manifests: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+/// 開く順序を決めるために、ディスクに通常ファイルがない場合を区別する。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum WorkTreeDifference {
+    Absent,
+    Modified,
+}
+
+/// 作業ツリーが途中で伸びても index の長さを超えて読み続けない。末尾は EOF だけを確かめる。
+fn matches_index(mut reader: impl Read, bytes: &[u8]) -> io::Result<bool> {
+    let mut buffer = [0; READ_CHUNK_BYTES];
+    for chunk in bytes.chunks(buffer.len()) {
+        let block = &mut buffer[..chunk.len()];
+        reader.read_exact(block)?;
+        if block != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(reader.read(&mut buffer[..1])? == 0)
+}
+
+fn work_tree_difference(path: &Path, bytes: &[u8]) -> Option<WorkTreeDifference> {
+    // 作業ツリーでリンクや名前付きパイプに置き換わっていても開かない。
+    let Ok(metadata) = path.symlink_metadata() else {
+        return Some(WorkTreeDifference::Absent);
+    };
+    if !metadata.is_file() {
+        return Some(WorkTreeDifference::Absent);
+    }
+    if metadata.len() != bytes.len() as u64 {
+        return Some(WorkTreeDifference::Modified);
+    }
+    let same = std::fs::File::open(path)
+        .and_then(|file| matches_index(file, bytes))
+        .unwrap_or(false);
+    (!same).then_some(WorkTreeDifference::Modified)
 }
 
 /// `git ls-files -s` の 1 行のうち、読むと決めたもの。
@@ -76,18 +119,69 @@ impl IndexSources {
         let output = cat_file_output_of(root, requested)?;
         let blobs = blobs_of(&output, entries.len())?;
 
-        Ok(Self {
-            files: entries
-                .into_iter()
-                .zip(blobs)
-                .map(|(entry, blob)| (root.join(entry.path), blob))
-                .collect(),
-        })
+        let files = entries
+            .into_iter()
+            .zip(blobs)
+            .map(|(entry, blob)| (root.join(entry.path), blob))
+            .collect();
+        Ok(Self::new(files))
+    }
+
+    fn new(files: BTreeMap<PathBuf, Vec<u8>>) -> Self {
+        let mut versioned_manifests = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+        for path in files.keys() {
+            if path.file_name().is_some_and(is_versioned_manifest_name) {
+                versioned_manifests
+                    .entry(path.with_file_name(MANIFEST_FILE_NAME))
+                    .or_default()
+                    .push(path.clone());
+            }
+        }
+        Self {
+            files,
+            versioned_manifests,
+        }
     }
 
     /// 読んだファイルのパス。パス順。
     pub fn paths(&self) -> Vec<PathBuf> {
         self.files.keys().cloned().collect()
+    }
+
+    /// サーバがディスクから同じ内容を読めないファイルの index 版。通常ファイルの有無も返す。
+    ///
+    /// git の差分は改行の変換やフィルターで消えることがある。位置を照合するので
+    /// バイト列そのものを比べる。削除・置き換え・読み取り失敗も同一とは扱わない。
+    /// UTF-8 でないファイルは走査時の `SkippedFile` に残し、別の版では開かない。
+    pub(crate) fn differing_sources(
+        &self,
+        include: impl Fn(&Path) -> bool,
+    ) -> impl Iterator<Item = (&Path, &str, WorkTreeDifference)> {
+        self.files.iter().filter_map(move |(path, bytes)| {
+            if !include(path) {
+                return None;
+            }
+            let text = std::str::from_utf8(bytes).ok()?;
+            let difference = work_tree_difference(path, bytes)?;
+            Some((path.as_path(), text, difference))
+        })
+    }
+
+    /// 版別マニフェストの列挙も index で行い、未ステージの追加・削除を混ぜない。
+    pub(super) fn swift_package_manifests_at(
+        &self,
+        manifest: &Path,
+    ) -> io::Result<Option<Vec<String>>> {
+        if !self.files.contains_key(manifest) {
+            return Ok(None);
+        }
+        let mut sources = vec![self.source_of(manifest)?];
+        if let Some(paths) = self.versioned_manifests.get(manifest) {
+            for path in paths {
+                sources.push(self.source_of(path)?);
+            }
+        }
+        Ok(Some(sources))
     }
 
     /// そのファイルの index の版を、文字列として返す。
@@ -165,7 +259,7 @@ fn index_entries_of(listed: &[u8], language: SourceLanguage) -> Result<Vec<Index
 ///
 /// 見るのは親のディレクトリだけ。作業ツリーの走査もディレクトリの名前で外し、
 /// ファイルの名前では外さない。
-fn is_under_excluded_directory(path: &Path) -> bool {
+pub(super) fn is_under_excluded_directory(path: &Path) -> bool {
     path.parent()
         .is_some_and(|parent| parent.iter().any(is_excluded_name))
 }
@@ -259,6 +353,87 @@ fn blobs_of(output: &[u8], expected: usize) -> Result<Vec<Vec<u8>>, DiffError> {
 mod tests {
     use super::*;
 
+    use crate::codebase::SourceTree;
+    use std::sync::Arc;
+
+    impl SourceTree {
+        /// LSP が絶対パスを返す一方、CLI は `.` を走査の根にする。
+        pub(crate) fn staged_fixture(absolute_root: &Path, files: &[(&str, &[u8])]) -> Self {
+            assert!(absolute_root.is_absolute());
+            let root = PathBuf::from(".");
+            let files = files
+                .iter()
+                .map(|(path, bytes)| (root.join(path), bytes.to_vec()))
+                .collect();
+            Self::Index {
+                index: Arc::new(IndexSources::new(files)),
+                root,
+                absolute_root: absolute_root.to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn test_staged_semantics_stops_comparing_at_a_mismatch_or_the_end_of_the_index() {
+        let expected = vec![b'x'; READ_CHUNK_BYTES + 1];
+        assert!(matches_index(expected.as_slice(), &expected).unwrap());
+        let mut different = expected.clone();
+        different[0] = b'y';
+        let mut remaining = different.as_slice();
+        assert!(!matches_index(&mut remaining, &expected).unwrap());
+        assert_eq!(remaining, b"x", "違いが判明した後のブロックは読まない");
+
+        // 長さを調べた後の伸縮。末尾を確かめる読み込みも 1 バイトで止まる。
+        let mut longer = &b"xyz"[..];
+        assert!(!matches_index(&mut longer, b"x").unwrap());
+        assert_eq!(longer, b"z");
+        assert_eq!(
+            matches_index(&b"x"[..], b"xx").unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn test_staged_semantics_scopes_versioned_manifests_to_their_package() {
+        let sources = IndexSources::new(BTreeMap::from([
+            (PathBuf::from("App/Package.swift"), b"app".to_vec()),
+            (PathBuf::from("App/Package@swift-6.swift"), b"six".to_vec()),
+            (PathBuf::from("App/Package@swift-5.swift"), b"five".to_vec()),
+            (PathBuf::from("App/Lib/Package.swift"), b"lib".to_vec()),
+            (PathBuf::from("App/Lib/Package@swift-6.swift"), vec![0xff]),
+        ]));
+        let app = sources
+            .swift_package_manifests_at(Path::new("App/Package.swift"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(app, ["app", "five", "six"]);
+        let lib = sources.swift_package_manifests_at(Path::new("App/Lib/Package.swift"));
+        assert_eq!(lib.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn test_staged_semantics_never_falls_back_to_a_work_tree_source_in_scope() {
+        let root = crate::test_support::repository_path("src");
+        let sources = SourceTree::staged_fixture(&root, &[("lib.rs", &[0xff])]);
+        for (file, kind) in [
+            ("lib.rs", io::ErrorKind::InvalidData),
+            ("main.rs", io::ErrorKind::NotFound),
+        ] {
+            let path = root.join(file);
+            assert!(crate::codebase::source_of(&path).is_ok());
+            assert_eq!(sources.semantic_source_of(&path).unwrap_err().kind(), kind);
+        }
+        let scan = crate::test_support::repository_path("tests/fixtures/scan");
+        let dependency = scan.join("node_modules/ignored.ts");
+        let excluded = SourceTree::staged_fixture(&scan, &[]);
+        for tree in [sources, excluded] {
+            assert_eq!(
+                tree.semantic_source_of(&dependency).unwrap(),
+                include_str!("../../tests/fixtures/scan/node_modules/ignored.ts")
+            );
+        }
+    }
+
     const OBJECT: &str = "587be6b4c3f93f93c489c0111bba5596147a26cb";
 
     fn listed(records: &[&str]) -> Vec<u8> {
@@ -344,14 +519,14 @@ mod tests {
     fn test_index_sources_paths_are_in_the_same_order_as_the_work_tree_walk() {
         // git は index をバイト順に並べる（`a-b/y.ts` が `a/x.ts` より前）。作業ツリーの走査は
         // パスの要素順なので、そのまま並べると `--staged` の有無で候補ペアの並びが変わる
-        let sources = IndexSources {
-            files: [
+        let sources = IndexSources::new(
+            [
                 (PathBuf::from("./a-b/y.ts"), Vec::new()),
                 (PathBuf::from("./a/x.ts"), Vec::new()),
             ]
             .into_iter()
             .collect(),
-        };
+        );
 
         assert_eq!(
             sources.paths(),
@@ -403,9 +578,7 @@ mod tests {
     #[test]
     fn test_index_sources_source_of_non_utf8_content_is_invalid_data() {
         let path = PathBuf::from("src/a.ts");
-        let sources = IndexSources {
-            files: BTreeMap::from([(path.clone(), vec![0xff, 0xfe])]),
-        };
+        let sources = IndexSources::new(BTreeMap::from([(path.clone(), vec![0xff, 0xfe])]));
 
         let result = sources.source_of(&path);
 
