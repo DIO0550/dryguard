@@ -128,7 +128,7 @@ LSP が起動しない・`callHierarchy` が使えない・チャンクが切り
 比較に残らない綴りの型名は、どれであっても落とす。差し込みで消えた・正規化で落ちた名前は、
 **辿れても辿れなくても同じ答えになる**。
 
-**「尋ねていない」の中身は 3 通りあり、言い切れることが違う**
+**「尋ねていない」の中身は 4 通りあり、言い切れることが違う**
 （`semantics::type_signature` の `UntracedReason`）。
 
 | 中身 | 言い切れること | 出し方 |
@@ -136,6 +136,7 @@ LSP が起動しない・`callHierarchy` が使えない・チャンクが切り
 | そのチャンクが**注釈を省ける位置**の注釈を省いた | **注釈が無いことを構文木から確かめてある** | 直す先を出す（注釈を書く） |
 | 比較に残る綴りの型名に、辿った記録が無い | **書かれていないのか、集め損ねたのかを区別できない** | 直す先を言い切らない |
 | **ソースの引数の数と綴りの引数の数が揃わない** | **どの引数が注釈を省いたのかを言えない** | 直す先を言い切らない |
+| **比較に残る綴りの型名に、辿った記録が 2 つ以上当たる**（Java だけ） | **型名は書かれていて記録もあるが、その出現がどれを指すかを言えない** | 何が起きたかを出す（集め損ねたとは出さない） |
 
 値の型の注釈を省いた関数と、**既定値を書いて引数の注釈を省いた**関数では、hover の綴りの
 その位置に推論された型名が現れるが、構文木のどこにもその名前が無いので `typeDefinition` を
@@ -423,9 +424,25 @@ Swift の JSON では空の definition を `no-definition-site` で表す。
 
 **Java の型名は definition で辿り、宣言の場所でそのまま比べる。** jdtls 1.63.0 の typeDefinition は
 結果を持たない応答を返すので definition を尋ねる（`semantics::resolved_type` の
-`java_traced_type_names_of`）。Java にエイリアスは無いので開く段は無い。**JDK の型は辿れない** —
-jdtls は `List` の位置の definition に空を返し（#394 で実測）、その型名は `NoJavaDefinitionSite` で
-「測れない」に倒れる（Rust の rust-src の案内を出さないよう `NoDefinitionSite` と分ける）。
+`java_traced_type_names_of`）。Java にエイリアスは無いので開く段は無い。**JDK の `java` パッケージの型は
+完全修飾名で同定する** — jdtls はソースの無い型（JDK・依存ライブラリ）の位置の definition に空を返すが（#394 で実測）、
+同じ位置の hover には `java.util.List<Integer>` の形で完全修飾名を返す（#517 で実測）。**`java` パッケージに限る** —
+`java` で始まるパッケージは JDK 以外のクラスローダが拒むので同じ完全修飾名は 1 つのクラスを指すが、依存ライブラリは
+別々のプロジェクトが同じ完全修飾名で版の違う jar を使える（`scan` は候補ペアのファイルすべてを含む根でサーバを 1 つだけ起こすので、1 つのセッションに複数のプロジェクトが入る）。
+ソースのある利用者の型が読み込みの途中で空の definition を返しても、`java` パッケージには入らない。hover を尋ねるのは definition が空だった型名だけで、
+場所の返った型は名前で比べない（別々のプロジェクトの同じ完全修飾名を同じ型と答える）。読むのは
+`syntax::java_qualified_name::JavaQualifiedTypeName` で、区切りが 2 つに届かない（型変数・パッケージの位置）・
+型引数の括弧が末尾でちょうど閉じない・書いた名前の区切りの並びが末尾に一致しない綴りは読まない
+（`Map.Entry` の `Map` の位置は `java.util.Map` を返す）。
+同定した型は宣言の場所と別の集合（`TypeSignature` の `qualified_types`）に持つ。読めなければ `NoJavaDefinitionSite` で
+「測れない」に倒れる（依存ライブラリの型・解決できない型名。後者の hover は空。Rust の rust-src の案内を出さないよう
+`NoDefinitionSite` と分ける）。hover が作業中・未提供・読めない応答なら、それぞれ `ServerStillWorking` /
+`HoverNotProvided` / `UnreadableTypeNameHover`。
+**メソッドの hover は型名を単純名で綴る**（`java.sql.Date` も `Date`）ので、比較に残る型名には、
+書いた綴りの区切りの並びの末尾が一致する記録を当てる（`java.util.List` / `Outer.Inner` と書いた型も
+`List` / `Inner` に当たる）。違う型を指す記録が 2 つ以上（単純名の `Date` と修飾名の `java.sql.Date`）なら、
+その出現がどれを指すかを言えないので「尋ねていない」（`AmbiguousSimpleName`）に倒す
+（`semantics::type_signature` の `java_records_of`）。
 hover は `static` を綴らないので、インスタンスメソッドのレシーバとコンストラクタの値の型は
 `syntax::chunk` が運ぶ直接囲む型の名前で足す（`Chunk::java_enclosing_type`）。囲む型を名前で
 言えないメンバー（匿名クラス・enum 定数の本体）は hover を送らずに `NoSignatureReader` にする。

@@ -515,6 +515,11 @@ fn untraced_text_of(reason: UntracedReason) -> &'static str {
         UntracedReason::NoTracedRecord => {
             "測れない (比較に残る型名を尋ねていない: ソースに書かれていないか、dryguard が集め損ねている)"
         }
+        // **「集め損ねた」と出さない。** 型名は書かれていて記録もあり、言えないのは
+        // jdtls が単純名で綴った出現がどちらの型かだけ
+        UntracedReason::AmbiguousSimpleName => {
+            "測れない (比較に残る型名がどの型を指すかを言えない: jdtls が単純名で綴る型を、同じ単純名の別の型と並べて書いている)"
+        }
     }
 }
 
@@ -542,7 +547,7 @@ fn unopened_text_of(reason: UnopenedReason) -> &'static str {
             "測れない (比較に残る型名を開けない: sourcekit-lsp が definition に宣言の場所を答えない)"
         }
         UnopenedReason::NoJavaDefinitionSite => {
-            "測れない (比較に残る型名を開けない: jdtls が definition に宣言の場所を答えない。JDK の型にはまだ答えられない)"
+            "測れない (比較に残る型名を開けない: jdtls が definition に宣言の場所を答えない。JDK の java パッケージ以外のソースの無い型（依存ライブラリ）は比べられない)"
         }
         UnopenedReason::UnreadableTypeDefinition => {
             "測れない (比較に残る型名を開けない: typeDefinition の応答を読めない)"
@@ -558,6 +563,9 @@ fn unopened_text_of(reason: UnopenedReason) -> &'static str {
         }
         UnopenedReason::UnreadableDeclarationHover => {
             "測れない (比較に残る型名を開けない: 宣言の位置の hover の応答を読めない)"
+        }
+        UnopenedReason::UnreadableTypeNameHover => {
+            "測れない (比較に残る型名を開けない: 型名の位置の hover の応答を読めない)"
         }
         UnopenedReason::HoverNotProvided => {
             "測れない (比較に残る型名を開けない: サーバが hover を提供していない)"

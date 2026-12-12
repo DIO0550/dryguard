@@ -137,8 +137,14 @@ fn test_jdtls_answers_hover_references_and_callees() {
 ///
 /// `member` は宣言の名前と引数リストの開き（`added(`）。コンストラクタはクラス名で書く。
 fn signature_fixture(member: &str) -> Location {
+    member_fixture("Signatures.java", member)
+}
+
+/// `tests/fixtures/java-lsp` の `shop` パッケージの `file` の中で、`member` を宣言している行の位置。
+fn member_fixture(file: &str, member: &str) -> Location {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/java-lsp/src/main/java/shop/Signatures.java");
+        .join("tests/fixtures/java-lsp/src/main/java/shop")
+        .join(file);
     let Ok(source) = source_of(&path) else {
         panic!("フィクスチャを読める: {}", path.display());
     };
@@ -161,7 +167,12 @@ fn signature_fixture(member: &str) -> Location {
 ///
 /// **構造類似度の閾値を 0 にして必ず尋ねる**（`tests/swift_lsp.rs` と同じ理由）。
 fn type_signature_match_of(member_a: &str, member_b: &str) -> TypeSignatureMatch {
-    let Ok(pair) = chunk_pair_of(&signature_fixture(member_a), &signature_fixture(member_b)) else {
+    type_signature_match_between(&signature_fixture(member_a), &signature_fixture(member_b))
+}
+
+/// 2 つの位置のメンバーを `compare` の経路で比べた、型シグネチャのシグナル。
+fn type_signature_match_between(a: &Location, b: &Location) -> TypeSignatureMatch {
+    let Ok(pair) = chunk_pair_of(a, b) else {
         panic!("どちらもメンバーの中を指している");
     };
     let Some(every_pair) = Threshold::new(0.0) else {
@@ -259,6 +270,33 @@ fn test_jdtls_methods_differing_only_in_throws_are_not_unifiable() {
     // 単一化可能に出る
     assert_eq!(
         type_signature_match_of("offset", "rounded"),
+        TypeSignatureMatch::NotUnifiable
+    );
+}
+
+#[test]
+#[ignore = "jdtls が要る。CI では入れて --ignored で走らせる"]
+fn test_jdtls_methods_taking_the_same_jdk_types_are_unifiable() {
+    let _turn = jdtls_turn();
+    // `List<Integer>` と `String` を取る。jdtls は JDK の型の definition に空を返すので、
+    // hover の完全修飾名で同定できなければ「測れない」になる
+    assert_eq!(
+        type_signature_match_of("counted", "tallied"),
+        TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "jdtls が要る。CI では入れて --ignored で走らせる"]
+fn test_jdtls_same_simple_name_from_different_packages_is_not_unifiable() {
+    let _turn = jdtls_turn();
+    // `java.util.List` と `java.awt.List`。メソッドの綴りはどちらも `int sized(List items)` なので、
+    // 完全修飾名を比べなければ単一化可能に出る
+    assert_eq!(
+        type_signature_match_between(
+            &signature_fixture("sized"),
+            &member_fixture("Widgets.java", "sized")
+        ),
         TypeSignatureMatch::NotUnifiable
     );
 }

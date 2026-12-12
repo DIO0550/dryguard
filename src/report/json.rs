@@ -787,6 +787,7 @@ fn unopened_name_of(reason: UnopenedReason) -> &'static str {
         UnopenedReason::UnreadableDeclaringDocument => "unreadable-declaring-document",
         UnopenedReason::NoSpellingAtDeclaration => "no-spelling-at-declaration",
         UnopenedReason::UnreadableDeclarationHover => "unreadable-declaration-hover",
+        UnopenedReason::UnreadableTypeNameHover => "unreadable-type-name-hover",
         UnopenedReason::HoverNotProvided => "hover-not-provided",
         UnopenedReason::ServerStillWorking => "server-still-working",
         UnopenedReason::UnopenableAlias => "unopenable-alias",
@@ -810,6 +811,7 @@ fn untraced_name_of(reason: UntracedReason) -> &'static str {
         UntracedReason::OmittedTypeAnnotation => "omitted-type-annotation",
         UntracedReason::UnalignedParameters => "unaligned-parameters",
         UntracedReason::NoTracedRecord => "no-traced-record",
+        UntracedReason::AmbiguousSimpleName => "ambiguous-simple-name",
     }
 }
 

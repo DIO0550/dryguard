@@ -1,5 +1,7 @@
 package shop;
 
+import java.util.List;
+
 public class Signatures {
     private final int base;
 
@@ -53,5 +55,19 @@ public class Signatures {
             return base;
         }
         return base * values[0];
+    }
+
+    public static int counted(List<Integer> items, String label) {
+        int size = items.size();
+        return size + label.length();
+    }
+
+    public static int tallied(List<Integer> values, String name) {
+        int size = values.size();
+        return size + name.length();
+    }
+
+    public static int sized(List items) {
+        return items.size();
     }
 }
