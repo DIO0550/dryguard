@@ -583,7 +583,13 @@ export function shippingFee(weight: number, rate: number): number {
 
 #[test]
 #[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
-fn test_staged_semantics_opens_a_missing_candidate_before_its_importer() {
+fn test_staged_semantics_resolves_missing_candidates_even_if_the_importer_is_missing() {
+    for importer_path in ["pair.ts", "pair.tsx"] {
+        assert_missing_candidates_resolve(importer_path);
+    }
+}
+
+fn assert_missing_candidates_resolve(importer_path: &str) {
     let importer = format!(
         "import {{ Amount }} from \"./types\";\n{}",
         DISCOUNT.replace("price: number", "price: Amount")
@@ -592,26 +598,36 @@ fn test_staged_semantics_opens_a_missing_candidate_before_its_importer() {
     let root = committed_work_tree(
         "staged-missing-candidate",
         &[
-            ("tsconfig.json", r#"{"include":["*.ts"]}"#),
-            ("pair.ts", &importer),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"jsx":"preserve"},"include":["*.ts","*.tsx"]}"#,
+            ),
+            (importer_path, &importer),
             ("types.ts", &types),
         ],
     );
     write_file(
         &root,
-        "pair.ts",
+        importer_path,
         &importer.replace("discounted, 0", "discounted, 1"),
     );
-    git(&root, &["add", "pair.ts"]);
+    git(&root, &["add", importer_path]);
     fs::remove_file(root.join("types.ts")).expect("比較相手を作業ツリーからだけ消せる");
-    // 読み込み側も作業ツリーと異なる。単なるパス順なら pair.ts が先になる。
-    write_file(&root, "pair.ts", &importer);
-    let reasons = check_reasons(&root, DiffTarget::Index);
-    assert_eq!(
-        signal_value(&reasons, "type-signature-match")["unifiable"],
-        true,
-        "{reasons}"
-    );
+    // 読み込み側も作業ツリーと異なる。単なるパス順なら import 側が先になる。
+    write_file(&root, importer_path, &importer);
+    let assert_resolved = || {
+        let reasons = check_reasons(&root, DiffTarget::Index);
+        assert_eq!(
+            signal_value(&reasons, "type-signature-match")["unifiable"],
+            true,
+            "{reasons}"
+        );
+    };
+    assert_resolved();
+
+    // 両方ともディスクにないときにも、後から開かれた types.ts を解決できる。
+    fs::remove_file(root.join(importer_path)).expect("import 側も作業ツリーからだけ消せる");
+    assert_resolved();
 }
 
 #[test]

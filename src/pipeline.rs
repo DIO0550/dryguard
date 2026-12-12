@@ -22,7 +22,7 @@ use crate::classification::{
     Classification, ConfiguredThresholds, classification_of, is_structurally_similar,
 };
 use crate::codebase::diff::{ChangedLines, DiffError, DiffSides, DiffTarget};
-use crate::codebase::index::IndexSources;
+use crate::codebase::index::{IndexSources, WorkTreeDifference};
 use crate::codebase::{CodebaseError, SourceLanguage, SourceTree};
 use crate::domain_declaration::{AmbiguousDomain, DomainDeclarations, DomainName};
 use crate::line_number::LineNumber;
@@ -2321,18 +2321,55 @@ fn asked_paths_of(chunks: &[ScannedChunk], asked: &BTreeSet<usize>) -> Vec<PathB
 }
 
 /// 作業ツリーと異なる担当言語のファイル。根と問い合わせ対象は広げない。
-fn staged_documents_of(sources: &SourceTree, server: &ServerCommand) -> Vec<SourceDocument> {
+#[derive(Default)]
+struct StagedDocuments {
+    absent: Vec<SourceDocument>,
+    modified: Vec<SourceDocument>,
+}
+
+impl StagedDocuments {
+    fn open_in(&self, session: &mut Session) -> Result<(), ClientError> {
+        for document in &self.absent {
+            session.open_document(document)?;
+        }
+        // tsserver は import 先がまだ無かったときの解決失敗を覚えている。
+        // 欠落同士の依存も扱えるよう、最後のファイルが揃う前に開いた TS / TSX だけを
+        // 他を開いたまま開き直す。依存グラフや tsconfig の解決規則をここに複製しない。
+        for document in self.absent.iter().rev().skip(1) {
+            if matches!(
+                Grammar::of_path(document.path()),
+                Some(Grammar::TypeScript | Grammar::Tsx)
+            ) {
+                session.close_document(document)?;
+                session.open_document(document)?;
+            }
+        }
+        for document in &self.modified {
+            session.open_document(document)?;
+        }
+        Ok(())
+    }
+}
+
+fn staged_documents_of(sources: &SourceTree, server: &ServerCommand) -> StagedDocuments {
+    let mut staged = StagedDocuments::default();
     let SourceTree::Index { index, .. } = sources else {
-        return Vec::new();
+        return staged;
     };
-    index
-        .differing_sources(|path| {
-            Grammar::of_path(path).is_some_and(|grammar| server.supports(grammar))
-        })
+    let supported =
+        |path: &Path| Grammar::of_path(path).is_some_and(|grammar| server.supports(grammar));
+    for (path, text, difference) in index.differing_sources(supported) {
         // URI にできない候補外のパスがあっても、無関係なペアの問い合わせを止めない。
         // 候補自身の変換エラーは documents_of で先に報告する。
-        .filter_map(|(path, text)| SourceDocument::new(path, text.to_owned()).ok())
-        .collect()
+        let Ok(document) = SourceDocument::new(path, text.to_owned()) else {
+            continue;
+        };
+        match difference {
+            WorkTreeDifference::Absent => staged.absent.push(document),
+            WorkTreeDifference::Modified => staged.modified.push(document),
+        }
+    }
+    staged
 }
 
 /// 開かせたドキュメントに、チャンクごとの hover と references と callHierarchy を尋ねる。
@@ -2358,12 +2395,13 @@ fn asked_scan_semantics_of(
     (asked, documents): (&BTreeSet<usize>, &AskedDocuments),
     declarations: &DomainDeclarations,
     sources: &SourceTree,
-    staged: Vec<SourceDocument>,
+    staged: StagedDocuments,
 ) -> ScanSemantics {
-    // 作業ツリーから消えた import 先を後で開くと、tsserver は候補ファイルを
-    // 開いた時点での「解決できない」という結果を返す。消えたファイルは候補でも先に開く。
-    // 同じ URI の didOpen は Session が重ねて送らない。
-    for document in staged.iter().chain(&documents.documents) {
+    if let Err(cause) = staged.open_in(session) {
+        return ScanSemantics::from_failure(chunks.len(), asked, SemanticsError::Client(cause));
+    }
+    // index 版を先に開いた候補には Session が didOpen を重ねて送らない。
+    for document in &documents.documents {
         if let Err(cause) = session.open_document(document) {
             return ScanSemantics::from_failure(chunks.len(), asked, SemanticsError::Client(cause));
         }
@@ -3645,12 +3683,17 @@ mod tests {
     #[test]
     fn test_staged_semantics_preopens_only_differing_sources_for_this_server() {
         let path = "tests/fixtures/billing/discount.ts";
+        let original = include_str!("../tests/fixtures/billing/discount.ts");
+        let changed = original.replace("0.1", "0.2");
+        assert_ne!(changed, original);
+        assert_eq!(changed.len(), original.len());
         let sources = SourceTree::staged_fixture(
             Path::new(env!("CARGO_MANIFEST_DIR")),
             &[
+                (path, changed.as_bytes()),
                 (
-                    path,
-                    include_bytes!("../tests/fixtures/billing/discount.ts"),
+                    "tests/fixtures/accessors/holder.ts",
+                    include_bytes!("../tests/fixtures/accessors/holder.ts"),
                 ),
                 ("missing.d.ts", b"export type Amount = number;"),
                 ("other.rs", b"pub type Amount = u32;"),
@@ -3658,9 +3701,12 @@ mod tests {
             ],
         );
         let documents = staged_documents_of(&sources, &ServerCommand::typescript());
-        assert_eq!(documents.len(), 1);
-        assert!(documents[0].path().ends_with("missing.d.ts"));
-        assert_eq!(documents[0].source(), "export type Amount = number;");
+        assert_eq!(documents.modified.len(), 1);
+        assert!(documents.modified[0].path().ends_with(path));
+        assert_eq!(documents.modified[0].source(), changed);
+        assert_eq!(documents.absent.len(), 1);
+        assert!(documents.absent[0].path().ends_with("missing.d.ts"));
+        assert_eq!(documents.absent[0].source(), "export type Amount = number;");
     }
 
     #[test]
