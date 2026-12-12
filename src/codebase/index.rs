@@ -17,6 +17,7 @@ use std::thread;
 use super::SourceLanguage;
 use super::diff::{DiffError, git_output_of, path_of};
 use super::is_excluded_name;
+use crate::syntax::swift_package::is_versioned_manifest_name;
 use crate::syntax::tree::Grammar;
 
 /// 通常のファイルの mode。シンボリックリンク（`120000`）とサブモジュール（`160000`）は読まない。
@@ -88,6 +89,60 @@ impl IndexSources {
     /// 読んだファイルのパス。パス順。
     pub fn paths(&self) -> Vec<PathBuf> {
         self.files.keys().cloned().collect()
+    }
+
+    /// サーバがディスクから同じ内容を読めないファイルの index 版。通常ファイルが無いものを先に返す。
+    ///
+    /// git の差分は改行の変換やフィルターで消えることがある。位置を照合するので
+    /// バイト列そのものを比べる。削除・置き換え・読み取り失敗も同一とは扱わない。
+    /// UTF-8 でないファイルは走査時の `SkippedFile` に残し、別の版では開かない。
+    pub(crate) fn differing_sources(
+        &self,
+        include: impl Fn(&Path) -> bool,
+    ) -> impl Iterator<Item = (&Path, &str)> {
+        let mut absent = Vec::new();
+        let mut modified = Vec::new();
+        for (path, bytes) in &self.files {
+            if !include(path) {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            // 作業ツリーでリンクや名前付きパイプに置き換わっていても開かない。
+            let regular = path
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_file());
+            if !regular {
+                absent.push((path.as_path(), text));
+                continue;
+            }
+            if !std::fs::read(path).is_ok_and(|body| body == *bytes) {
+                modified.push((path.as_path(), text));
+            }
+        }
+        absent.into_iter().chain(modified)
+    }
+
+    /// 版別マニフェストの列挙も index で行い、未ステージの追加・削除を混ぜない。
+    pub(super) fn swift_package_manifests_at(
+        &self,
+        manifest: &Path,
+    ) -> io::Result<Option<Vec<String>>> {
+        if !self.files.contains_key(manifest) {
+            return Ok(None);
+        }
+        let mut sources = vec![self.source_of(manifest)?];
+        for path in self
+            .files
+            .keys()
+            .filter(|path| path.parent() == manifest.parent())
+        {
+            if path.file_name().is_some_and(is_versioned_manifest_name) {
+                sources.push(self.source_of(path)?);
+            }
+        }
+        Ok(Some(sources))
     }
 
     /// そのファイルの index の版を、文字列として返す。
@@ -165,7 +220,7 @@ fn index_entries_of(listed: &[u8], language: SourceLanguage) -> Result<Vec<Index
 ///
 /// 見るのは親のディレクトリだけ。作業ツリーの走査もディレクトリの名前で外し、
 /// ファイルの名前では外さない。
-fn is_under_excluded_directory(path: &Path) -> bool {
+pub(super) fn is_under_excluded_directory(path: &Path) -> bool {
     path.parent()
         .is_some_and(|parent| parent.iter().any(is_excluded_name))
 }
@@ -258,6 +313,49 @@ fn blobs_of(output: &[u8], expected: usize) -> Result<Vec<Vec<u8>>, DiffError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::codebase::SourceTree;
+    use std::sync::Arc;
+
+    impl SourceTree {
+        /// LSP が絶対パスを返す一方、CLI は `.` を走査の根にする。
+        pub(crate) fn staged_fixture(absolute_root: &Path, files: &[(&str, &[u8])]) -> Self {
+            assert!(absolute_root.is_absolute());
+            let root = PathBuf::from(".");
+            let files = files
+                .iter()
+                .map(|(path, bytes)| (root.join(path), bytes.to_vec()))
+                .collect();
+            Self::Index {
+                index: Arc::new(IndexSources { files }),
+                root,
+                absolute_root: absolute_root.to_owned(),
+            }
+        }
+    }
+
+    #[test]
+    fn test_staged_semantics_never_falls_back_to_a_work_tree_source_in_scope() {
+        let root = crate::test_support::repository_path("src");
+        let sources = SourceTree::staged_fixture(&root, &[("lib.rs", &[0xff])]);
+        for (file, kind) in [
+            ("lib.rs", io::ErrorKind::InvalidData),
+            ("main.rs", io::ErrorKind::NotFound),
+        ] {
+            let path = root.join(file);
+            assert!(crate::codebase::source_of(&path).is_ok());
+            assert_eq!(sources.semantic_source_of(&path).unwrap_err().kind(), kind);
+        }
+        let scan = crate::test_support::repository_path("tests/fixtures/scan");
+        let dependency = scan.join("node_modules/ignored.ts");
+        let excluded = SourceTree::staged_fixture(&scan, &[]);
+        for tree in [sources, excluded] {
+            assert_eq!(
+                tree.semantic_source_of(&dependency).unwrap(),
+                include_str!("../../tests/fixtures/scan/node_modules/ignored.ts")
+            );
+        }
+    }
 
     const OBJECT: &str = "587be6b4c3f93f93c489c0111bba5596147a26cb";
 

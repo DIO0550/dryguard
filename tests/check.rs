@@ -5,8 +5,8 @@
 //! （rules/testing.md「ステージをまたぐテストと単体のテストを分ける」）。
 //!
 //! 入力は一時ディレクトリに作る git の作業ツリー。git は実物を起動する
-//! （`rules/testing.md`「モックは使わない」）。LSP は起動できないサーバを渡して、
-//! 使えない環境の経路を通す。
+//! （`rules/testing.md`「モックは使わない」）。実サーバで意味情報を確かめるテストは
+//! `#[ignore]` で分け、通常の走査テストでは起動できないサーバを渡す。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -489,6 +489,190 @@ fn check_against(root: &Path, base: &str, target: DiffTarget) -> Result<Scan, Ch
 
 fn includes_file(pair: &CandidatePair, file: &str) -> bool {
     pair.location_a().path().ends_with(file) || pair.location_b().path().ends_with(file)
+}
+
+/// 相対パスの根で CLI を実行し、候補ペアの理由を取り出す。
+fn check_reasons(root: &Path, target: DiffTarget) -> serde_json::Value {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dryguard"));
+    command
+        .current_dir(root)
+        .args(["check", "--diff", "--format", "json", "--explain"]);
+    if target == DiffTarget::Index {
+        command.arg("--staged");
+    }
+    let Ok(output) = command.output() else {
+        panic!("CLI を起動できない")
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let Ok(scan) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+        panic!(
+            "JSON の判定が必要: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    };
+    let Some(pairs) = scan["candidate_pairs"].as_array() else {
+        panic!("候補が配列でない: {scan}")
+    };
+    assert_eq!(pairs.len(), 1, "{scan}");
+    pairs[0]["reasons"].clone()
+}
+
+fn signal_value<'a>(reasons: &'a serde_json::Value, signal: &str) -> &'a serde_json::Value {
+    let Some(reasons) = reasons.as_array() else {
+        panic!("候補の理由が配列でない: {reasons}")
+    };
+    let Some(reason) = reasons.iter().find(|reason| reason["signal"] == signal) else {
+        panic!("指定したシグナルがない: {signal}, {reasons:?}")
+    };
+    &reason["value"]
+}
+
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_staged_semantics_uses_a_typescript_alias_outside_the_candidate_files() {
+    let pair = r#"import { Amount } from "./types";
+export function applyDiscount(price: Amount, rate: number): number {
+  const discounted = Number(price) * (1 - rate);
+  return Math.max(discounted, 0);
+}
+export function shippingFee(weight: number, rate: number): number {
+  const fee = Number(weight) * (1 + rate);
+  return Math.max(fee, 0);
+}
+"#;
+    let root = committed_work_tree(
+        "staged-alias",
+        &[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"strict":true},"include":["*.ts"]}"#,
+            ),
+            ("pair.ts", pair),
+            ("types.ts", "export type Amount = number;\n"),
+        ],
+    );
+    write_file(
+        &root,
+        "pair.ts",
+        &pair.replace("discounted, 0", "discounted, 1"),
+    );
+    git(&root, &["add", "pair.ts"]);
+    // 宣言の位置も変える。先に作業ツリーで位置を尋ねてから index を開いても遅い。
+    write_file(&root, "types.ts", "\nexport type Amount = string;\n");
+
+    let signature =
+        |target| signal_value(&check_reasons(&root, target), "type-signature-match").clone();
+    assert_eq!(signature(DiffTarget::WorkTree)["unifiable"], false);
+    assert_eq!(signature(DiffTarget::Index)["unifiable"], true);
+
+    fs::remove_file(root.join("types.ts")).expect("宣言ファイルを作業ツリーからだけ消せる");
+    assert_eq!(signature(DiffTarget::Index)["unifiable"], true);
+
+    // 逆に宣言が作業ツリーにしかない場合、サーバが位置を返しても採用しない。
+    write_file(&root, "types.ts", "export type Amount = number;\n");
+    git(&root, &["rm", "--cached", "--quiet", "types.ts"]);
+    assert_eq!(
+        signature(DiffTarget::Index)["unopened"],
+        "unreadable-declaring-document"
+    );
+}
+
+#[test]
+#[ignore = "typescript-language-server が要る。CI では入れて --ignored で走らせる"]
+fn test_staged_semantics_opens_a_missing_candidate_before_its_importer() {
+    let importer = format!(
+        "import {{ Amount }} from \"./types\";\n{}",
+        DISCOUNT.replace("price: number", "price: Amount")
+    );
+    let types = format!("export type Amount = number;\n{FEE}");
+    let root = committed_work_tree(
+        "staged-missing-candidate",
+        &[
+            ("tsconfig.json", r#"{"include":["*.ts"]}"#),
+            ("pair.ts", &importer),
+            ("types.ts", &types),
+        ],
+    );
+    write_file(
+        &root,
+        "pair.ts",
+        &importer.replace("discounted, 0", "discounted, 1"),
+    );
+    git(&root, &["add", "pair.ts"]);
+    fs::remove_file(root.join("types.ts")).expect("比較相手を作業ツリーからだけ消せる");
+    // 読み込み側も作業ツリーと異なる。単なるパス順なら pair.ts が先になる。
+    write_file(&root, "pair.ts", &importer);
+    let reasons = check_reasons(&root, DiffTarget::Index);
+    assert_eq!(
+        signal_value(&reasons, "type-signature-match")["unifiable"],
+        true,
+        "{reasons}"
+    );
+}
+
+#[test]
+#[ignore = "rust-analyzer が要る。CI では入れて --ignored で走らせる"]
+fn test_staged_semantics_reads_rust_aliases_and_excludes_in_file_test_references() {
+    let source = r#"mod types;
+use types::Amount;
+
+pub fn apply_discount(price: Amount, rate: u32) -> u32 {
+    let discounted = price * (100 - rate);
+    discounted / 100
+}
+pub fn shipping_fee(weight: u32, rate: u32) -> u32 {
+    let fee = weight * (100 + rate);
+    fee / 100
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both() {
+        assert_eq!(apply_discount(3, 0), shipping_fee(3, 0));
+    }
+}
+"#;
+    let root = committed_work_tree(
+        "staged-rust-test",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"staged_test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            ),
+            ("src/lib.rs", source),
+            ("src/types.rs", "pub type Amount = u32;\n"),
+        ],
+    );
+    let staged = source.replace("discounted / 100", "discounted / 99");
+    write_file(&root, "src/lib.rs", &staged);
+    git(&root, &["add", "src/lib.rs"]);
+    // 参照位置は変えず、テストの印だけを作業ツリーで外す。
+    write_file(&root, "src/lib.rs", &staged.replace("#[", "//"));
+
+    write_file(&root, "src/types.rs", "\npub type Amount = i32;\n");
+    let work_tree = check_reasons(&root, DiffTarget::WorkTree);
+    let index = check_reasons(&root, DiffTarget::Index);
+    assert_eq!(
+        signal_value(&work_tree, "caller-domain-overlap")["status"],
+        "measured"
+    );
+    assert_eq!(
+        signal_value(&index, "caller-domain-overlap")["reason"],
+        "no-references"
+    );
+    assert_eq!(
+        signal_value(&work_tree, "type-signature-match")["unifiable"],
+        false
+    );
+    assert_eq!(
+        signal_value(&index, "type-signature-match")["unifiable"],
+        true
+    );
 }
 
 #[test]

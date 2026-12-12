@@ -14,6 +14,9 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use self::index::IndexSources;
 
 use crate::syntax::swift_package::{MANIFEST_FILE_NAME, is_versioned_manifest_name};
 use crate::syntax::tree::Grammar;
@@ -74,6 +77,90 @@ impl SourceLanguage {
             (Self::Java, Grammar::TypeScript | Grammar::Tsx | Grammar::Rust) => false,
             (Self::TypeScript | Self::Rust | Self::Swift, Grammar::Java) => false,
             (Self::TypeScript | Self::Rust | Self::Java, Grammar::Swift) => false,
+        }
+    }
+}
+
+/// チャンクの切り出しと、宣言・参照位置の照合に共通の読み元。
+///
+/// index のキーは差分と同じく走査の根の綴りを保つ。LSP が返す絶対パスだけを
+/// その綴りに戻す。作業ツリーに存在しないファイルもあるため、リンクは辿らない。
+#[derive(Debug, Clone, Default)]
+pub(crate) enum SourceTree {
+    #[default]
+    WorkTree,
+    Index {
+        index: Arc<IndexSources>,
+        root: PathBuf,
+        absolute_root: PathBuf,
+    },
+}
+
+impl SourceTree {
+    /// 走査対象のファイル。パス順。
+    ///
+    /// # Errors
+    /// 作業ツリーを歩けないとき。
+    pub(crate) fn paths_of(
+        &self,
+        root: &Path,
+        language: SourceLanguage,
+    ) -> Result<Vec<PathBuf>, CodebaseError> {
+        match self {
+            Self::WorkTree => source_paths_of(root, language),
+            Self::Index { index, .. } => Ok(index.paths()),
+        }
+    }
+
+    /// 走査対象のパスで読む。読めないファイルは呼び出し元で飛ばす。
+    pub(crate) fn source_of(&self, path: &Path) -> io::Result<String> {
+        match self {
+            Self::WorkTree => source_of(path),
+            Self::Index { index, .. } => index.source_of(path),
+        }
+    }
+
+    /// 走査対象に当たるパスは index に無くてもディスクで補わない。
+    /// 未追跡のファイルや index から消したファイルの宣言を採用してしまうため。
+    fn indexed_path(&self, path: &Path) -> Option<(&IndexSources, PathBuf)> {
+        let Self::Index {
+            index,
+            root,
+            absolute_root,
+        } = self
+        else {
+            return None;
+        };
+        let relative = path.strip_prefix(absolute_root).ok()?;
+        if index::is_under_excluded_directory(relative) {
+            return None;
+        }
+        Some((index, root.join(relative)))
+    }
+
+    /// LSP の宣言・参照元を読む。走査外の依存・生成インタフェースはディスクから読む。
+    ///
+    /// # Errors
+    /// 選んだ版が存在しないか、UTF-8 ソースとして読めないとき。
+    pub(crate) fn semantic_source_of(&self, path: &Path) -> io::Result<String> {
+        if Grammar::of_path(path).is_none() {
+            return source_of(path);
+        }
+        match self.indexed_path(path) {
+            Some((index, key)) => index.source_of(&key),
+            None => source_of(path),
+        }
+    }
+
+    /// # Errors
+    /// 選んだ版のマニフェストを確認できないか、UTF-8 として読めないとき。
+    pub(crate) fn swift_package_manifests_at(
+        &self,
+        directory: &Path,
+    ) -> io::Result<Option<Vec<String>>> {
+        match self.indexed_path(&directory.join(MANIFEST_FILE_NAME)) {
+            Some((index, key)) => index.swift_package_manifests_at(&key),
+            None => swift_package_manifests_at(directory),
         }
     }
 }
@@ -169,7 +256,7 @@ pub fn source_of(path: &Path) -> io::Result<String> {
 ///
 /// # Errors
 /// マニフェストを確認できないとき、または通常の UTF-8 ファイルとして読めないとき。
-pub(crate) fn swift_package_manifests_at(directory: &Path) -> io::Result<Option<Vec<String>>> {
+fn swift_package_manifests_at(directory: &Path) -> io::Result<Option<Vec<String>>> {
     let manifest = directory.join(MANIFEST_FILE_NAME);
     match fs::metadata(&manifest) {
         Ok(metadata) if metadata.is_file() => {}

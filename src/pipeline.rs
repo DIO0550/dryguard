@@ -23,7 +23,7 @@ use crate::classification::{
 };
 use crate::codebase::diff::{ChangedLines, DiffError, DiffSides, DiffTarget};
 use crate::codebase::index::IndexSources;
-use crate::codebase::{CodebaseError, SourceLanguage, source_of, source_paths_of};
+use crate::codebase::{CodebaseError, SourceLanguage, SourceTree};
 use crate::domain_declaration::{AmbiguousDomain, DomainDeclarations, DomainName};
 use crate::line_number::LineNumber;
 use crate::location::Location;
@@ -753,6 +753,7 @@ fn asked_semantics_of(
         position_a,
         &mut declarations_cache,
         &mut swift_declarations_cache,
+        &SourceTree::WorkTree,
     );
     let signature_b = resolved_type_signature_outcome_of(
         session,
@@ -761,6 +762,7 @@ fn asked_semantics_of(
         position_b,
         &mut declarations_cache,
         &mut swift_declarations_cache,
+        &SourceTree::WorkTree,
     );
 
     // 所属はファイルごとに 1 度だけ確かめる（走査側と同じ形。[`AskedMembership`]）。
@@ -823,6 +825,7 @@ fn resolved_type_signature_outcome_of(
     position: SourcePosition,
     declarations_cache: &mut RustDeclarationCache,
     swift_declarations_cache: &mut SwiftDeclarationCache,
+    sources: &SourceTree,
 ) -> Result<TypeSignatureOutcome, ClientError> {
     // 網羅 `match` にする。「Rust でなければ TypeScript」と書くと、grammar を足したときに
     // その言語の綴りを TypeScript の系統で読みにいく
@@ -837,7 +840,7 @@ fn resolved_type_signature_outcome_of(
         ),
         Grammar::TypeScript | Grammar::Tsx => {
             let traced = traced_type_names_of(session, document, chunk.type_references())?;
-            let unopened = unopened_declaring_documents_of(session, traced.declared())?;
+            let unopened = unopened_declaring_documents_of(session, traced.declared(), sources)?;
             let traced = opened_type_names_of(session, traced.with_unopened(unopened))?;
 
             type_signature_outcome_of(
@@ -896,6 +899,7 @@ fn resolved_type_signature_outcome_of(
 fn unopened_declaring_documents_of(
     session: &mut Session,
     declarations: &[TypeDeclaration],
+    sources: &SourceTree,
 ) -> Result<Vec<UnopenedTypeName>, ClientError> {
     let mut unopened = Vec::new();
 
@@ -904,7 +908,8 @@ fn unopened_declaring_documents_of(
 
         // 読めないのと `file:` URI にできないのは、どちらも「そのファイルを
         // 開かせられなかった」。直す先が同じなので分けない。
-        let opened = source_of(path)
+        let opened = sources
+            .semantic_source_of(path)
             .ok()
             .and_then(|text| SourceDocument::new(path, text).ok());
 
@@ -1368,8 +1373,8 @@ pub fn scan_with_language_servers(
 ///
 /// **index と比べる（[`DiffTarget::Index`]）ときは、比べる相手も含めて全部 index の版から
 /// 切り出す。** 未追跡のファイルは入らず、作業ツリーから消しただけのファイルは入る。
-/// Stage 2 がサーバに開かせるのも同じ版だが、宣言側・参照元として読むファイルと、
-/// サーバが自分で読むファイルは作業ツリーの版のまま（`README.md` の `check --diff`）。
+/// 走査対象の宣言・参照元も同じ版を使う。作業ツリーと異なる対象ソースは候補外でも
+/// 先に開かせる。プロジェクトの印やサーバ自身のビルドは作業ツリーに依存する。
 ///
 /// # Errors
 ///
@@ -1385,13 +1390,22 @@ pub fn check_with_language_servers(
     servers: LanguageServers<'_>,
 ) -> Result<Scan, CheckError> {
     let changed = ChangedLines::of(root, sides).map_err(CheckError::Diff)?;
-    let index = match sides.target() {
-        DiffTarget::WorkTree => None,
-        DiffTarget::Index => Some(IndexSources::of(root, language).map_err(CheckError::Diff)?),
-    };
-    let tree = match &index {
-        None => SourceTree::WorkTree,
-        Some(index) => SourceTree::Index(index),
+    let sources = match sides.target() {
+        DiffTarget::WorkTree => SourceTree::WorkTree,
+        DiffTarget::Index => {
+            let index = IndexSources::of(root, language).map_err(CheckError::Diff)?;
+            let absolute_root = crate::lsp::uri::absolute_path_of(root).map_err(|cause| {
+                CheckError::Scan(ScanError::Codebase(CodebaseError::DirectoryUnreadable {
+                    directory: root.to_owned(),
+                    cause,
+                }))
+            })?;
+            SourceTree::Index {
+                index: Arc::new(index),
+                root: root.to_owned(),
+                absolute_root,
+            }
+        }
     };
 
     scan_with_servers(
@@ -1403,7 +1417,7 @@ pub fn check_with_language_servers(
         servers,
         ScanScope::Changes {
             changed: &changed,
-            tree,
+            sources: &sources,
         },
     )
     .map_err(CheckError::Scan)
@@ -1446,7 +1460,7 @@ enum ScanScope<'a> {
     Changes {
         changed: &'a ChangedLines,
         /// 変わった行の行番号が指す版。チャンクもここから切り出す。
-        tree: SourceTree<'a>,
+        sources: &'a SourceTree,
     },
 }
 
@@ -1459,50 +1473,10 @@ impl<'a> ScanScope<'a> {
         }
     }
 
-    /// チャンクを切り出す版。
-    fn tree(self) -> SourceTree<'a> {
+    fn sources(self) -> &'a SourceTree {
         match self {
-            Self::Whole => SourceTree::WorkTree,
-            Self::Changes { tree, .. } => tree,
-        }
-    }
-}
-
-/// 走査するファイルの一覧と中身をどこから読むか。
-#[derive(Clone, Copy)]
-enum SourceTree<'a> {
-    /// 作業ツリーを歩いて読む。
-    WorkTree,
-    /// index から読んだ版（`check --diff --staged`）。
-    Index(&'a IndexSources),
-}
-
-impl SourceTree<'_> {
-    /// 走査対象のファイル。パス順。
-    ///
-    /// # Errors
-    ///
-    /// 作業ツリーを歩けないとき。
-    fn paths_of(
-        self,
-        root: &Path,
-        language: SourceLanguage,
-    ) -> Result<Vec<PathBuf>, CodebaseError> {
-        match self {
-            Self::WorkTree => source_paths_of(root, language),
-            Self::Index(index) => Ok(index.paths()),
-        }
-    }
-
-    /// そのファイルの中身。
-    ///
-    /// # Errors
-    ///
-    /// 開けない・読めない・UTF-8 として解釈できないとき。
-    fn source_of(self, path: &Path) -> io::Result<String> {
-        match self {
-            Self::WorkTree => source_of(path),
-            Self::Index(index) => index.source_of(path),
+            Self::Whole => &SourceTree::WorkTree,
+            Self::Changes { sources, .. } => sources,
         }
     }
 }
@@ -1516,7 +1490,7 @@ fn scan_with_servers(
     servers: LanguageServers<'_>,
     scope: ScanScope<'_>,
 ) -> Result<Scan, ScanError> {
-    let tree = scope.tree();
+    let tree = scope.sources();
     let paths = tree.paths_of(root, language).map_err(ScanError::Codebase)?;
     let file_count = paths.len();
     // **比べ始める前に全部確かめる。** 読めなかったファイルのように飛ばして続けると、
@@ -1584,6 +1558,7 @@ fn scan_with_servers(
         thresholds,
         declarations,
         servers,
+        tree,
         ScanInputs {
             file_count,
             skipped_files,
@@ -1652,7 +1627,7 @@ struct ScannedChunk {
 /// ファイルごとの読み込み・パース・切り出しを並列で回し、走査対象のパス順で返す。
 fn chunk_files(
     paths: &[PathBuf],
-    tree: SourceTree<'_>,
+    tree: &SourceTree,
     test_functions: TestFunctions,
 ) -> Vec<Result<ChunkedFile, SkippedFile>> {
     let mut prepared: Vec<_> = paths
@@ -1730,7 +1705,7 @@ fn is_swift_manifest(path: &Path) -> bool {
 /// **飛ばす理由をそのまま返す**ので、呼び出し側は 1 ファイルのために走査を止めずに済む。
 fn prepare_file(
     path: &Path,
-    tree: SourceTree<'_>,
+    tree: &SourceTree,
     test_functions: TestFunctions,
 ) -> Result<PreparedFile, SkippedFile> {
     let grammar = Grammar::of_path(path).ok_or_else(|| SkippedFile::UnreadableExtension {
@@ -1813,6 +1788,7 @@ fn scan_of_chunks(
     thresholds: ConfiguredThresholds,
     declarations: &DomainDeclarations,
     servers: LanguageServers<'_>,
+    sources: &SourceTree,
     inputs: ScanInputs,
 ) -> Scan {
     let compared: Vec<ComparedPairs> = chunks
@@ -1837,7 +1813,7 @@ fn scan_of_chunks(
         .collect();
 
     let asked = asked_chunk_indices_of(&candidates);
-    let semantics = ServedSemantics::ask(chunks, &asked, declarations, servers);
+    let semantics = ServedSemantics::ask(chunks, &asked, declarations, servers, sources);
     let candidate_pairs = candidates
         .into_iter()
         .map(|candidate| {
@@ -1892,6 +1868,7 @@ impl<'a> ServedSemantics<'a> {
         asked: &BTreeSet<usize>,
         declarations: &DomainDeclarations,
         servers: LanguageServers<'a>,
+        sources: &SourceTree,
     ) -> Self {
         let position_of = |index: &usize| servers.position_for(chunks[*index].chunk.grammar());
         let per_server = servers
@@ -1904,7 +1881,7 @@ impl<'a> ServedSemantics<'a> {
                     .copied()
                     .filter(|index| position_of(index) == Some(position))
                     .collect();
-                scan_semantics_of(chunks, &served, declarations, server)
+                scan_semantics_of(chunks, &served, declarations, server, sources)
             })
             .collect();
         let mut unserved = ScanSemantics::not_asked(chunks.len());
@@ -2227,6 +2204,7 @@ fn scan_semantics_of(
     asked: &BTreeSet<usize>,
     declarations: &DomainDeclarations,
     server: &ServerCommand,
+    sources: &SourceTree,
 ) -> ScanSemantics {
     if asked.is_empty() {
         return ScanSemantics::not_asked(chunks.len());
@@ -2236,10 +2214,8 @@ fn scan_semantics_of(
         Ok(documents) => documents,
         Err(cause) => return ScanSemantics::from_failure(chunks.len(), asked, cause),
     };
-    let root = match WorkspaceRoot::enclosing_project(
-        &asked_paths_of(chunks, asked),
-        server.project_markers(),
-    ) {
+    let paths = asked_paths_of(chunks, asked);
+    let root = match WorkspaceRoot::enclosing_project(&paths, server.project_markers()) {
         Ok(root) => root,
         Err(cause) => {
             return ScanSemantics::from_failure(
@@ -2269,6 +2245,8 @@ fn scan_semantics_of(
         chunks,
         (asked, &documents),
         declarations,
+        sources,
+        staged_documents_of(sources, server),
     );
 
     // **答えを受け取っていても、異常終了したサーバの答えは採らない**（[`semantics_of`]）。
@@ -2342,6 +2320,21 @@ fn asked_paths_of(chunks: &[ScannedChunk], asked: &BTreeSet<usize>) -> Vec<PathB
     unique.into_iter().collect()
 }
 
+/// 作業ツリーと異なる担当言語のファイル。根と問い合わせ対象は広げない。
+fn staged_documents_of(sources: &SourceTree, server: &ServerCommand) -> Vec<SourceDocument> {
+    let SourceTree::Index { index, .. } = sources else {
+        return Vec::new();
+    };
+    index
+        .differing_sources(|path| {
+            Grammar::of_path(path).is_some_and(|grammar| server.supports(grammar))
+        })
+        // URI にできない候補外のパスがあっても、無関係なペアの問い合わせを止めない。
+        // 候補自身の変換エラーは documents_of で先に報告する。
+        .filter_map(|(path, text)| SourceDocument::new(path, text.to_owned()).ok())
+        .collect()
+}
+
 /// 開かせたドキュメントに、チャンクごとの hover と references と callHierarchy を尋ねる。
 ///
 /// **hover をすべて先に送る。** references は先の作業の落ち着きを待つので
@@ -2364,17 +2357,21 @@ fn asked_scan_semantics_of(
     chunks: &[ScannedChunk],
     (asked, documents): (&BTreeSet<usize>, &AskedDocuments),
     declarations: &DomainDeclarations,
+    sources: &SourceTree,
+    staged: Vec<SourceDocument>,
 ) -> ScanSemantics {
-    // 開かせられなければ 1 つも尋ねられないので、ここは降りてよい。
-    for document in &documents.documents {
+    // 作業ツリーから消えた import 先を後で開くと、tsserver は候補ファイルを
+    // 開いた時点での「解決できない」という結果を返す。消えたファイルは候補でも先に開く。
+    // 同じ URI の didOpen は Session が重ねて送らない。
+    for document in staged.iter().chain(&documents.documents) {
         if let Err(cause) = session.open_document(document) {
             return ScanSemantics::from_failure(chunks.len(), asked, SemanticsError::Client(cause));
         }
     }
 
     let askable = askable_chunks_of(chunks, asked, documents);
-    let mut declarations_cache = RustDeclarationCache::default();
-    let mut swift_declarations_cache = SwiftDeclarationCache::default();
+    let mut declarations_cache = RustDeclarationCache::new(sources.clone());
+    let mut swift_declarations_cache = SwiftDeclarationCache::new(sources.clone());
     let signatures: Vec<Result<TypeSignatureOutcome, ClientError>> = askable
         .iter()
         .map(|askable| {
@@ -2385,6 +2382,7 @@ fn asked_scan_semantics_of(
                 askable.position,
                 &mut declarations_cache,
                 &mut swift_declarations_cache,
+                sources,
             )
         })
         .collect();
@@ -2394,7 +2392,7 @@ fn asked_scan_semantics_of(
     // にも往復が 1 回走る。そちらの答えは `NoName` にしかならない。
     let mut memberships: Vec<Option<AskedMembership>> =
         documents.documents.iter().map(|_| None).collect();
-    let mut reference_sources = ReferenceSources::default();
+    let mut reference_sources = ReferenceSources::new(sources.clone());
     let mut callers = Vec::with_capacity(askable.len());
     for askable in &askable {
         let membership = memberships[askable.document_index]
@@ -3642,6 +3640,27 @@ mod tests {
                 targeted: true,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_staged_semantics_preopens_only_differing_sources_for_this_server() {
+        let path = "tests/fixtures/billing/discount.ts";
+        let sources = SourceTree::staged_fixture(
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &[
+                (
+                    path,
+                    include_bytes!("../tests/fixtures/billing/discount.ts"),
+                ),
+                ("missing.d.ts", b"export type Amount = number;"),
+                ("other.rs", b"pub type Amount = u32;"),
+                ("unreadable.ts", &[0xff]),
+            ],
+        );
+        let documents = staged_documents_of(&sources, &ServerCommand::typescript());
+        assert_eq!(documents.len(), 1);
+        assert!(documents[0].path().ends_with("missing.d.ts"));
+        assert_eq!(documents[0].source(), "export type Amount = number;");
     }
 
     #[test]
