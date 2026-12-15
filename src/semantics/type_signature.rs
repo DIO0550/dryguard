@@ -20,7 +20,7 @@ use crate::lsp::{ClientError, HoverOutcome, Session, SignatureText, SourceDocume
 use crate::semantics::resolved_type::{
     QualifiedTypeName, ResolvedTypes, RustDeclarationCache, SwiftDeclarationCache, TracedTypeNames,
     TypeDeclaration, UnopenedReason, java_traced_type_names_of, rust_traced_type_names_of,
-    swift_alias_reason_of, swift_traced_type_names_of,
+    swift_traced_type_names_of, swift_type_reason_of,
 };
 use crate::source_position::SourcePosition;
 use crate::syntax::chunk::{AnnotatedPositions, OverloadDeclaration, TypeAnnotation};
@@ -474,9 +474,9 @@ pub(crate) fn swift_normalized_outcome_of(
     {
         return TypeSignatureOutcome::UnopenedTypeName { reason };
     }
-    if let Some(failure) = callable.alias_failure() {
+    if let Some(failure) = callable.type_failure() {
         return TypeSignatureOutcome::UnopenedTypeName {
-            reason: swift_alias_reason_of(failure),
+            reason: swift_type_reason_of(failure),
         };
     }
 
@@ -4356,6 +4356,39 @@ mod tests {
 
         assert!(!shop.is_unifiable_with(&bank));
         assert!(shop.is_unifiable_with(&swift_signature("func g(x: Money)", &in_shop)));
+    }
+
+    #[test]
+    fn test_swift_unknown_declaration_scope_blocks_only_possible_module_qualifiers() {
+        let path = "/repo/Sources/Shop/Missing.swift";
+        let traced = swift_traced(vec![
+            declared("Shop.Ledger", path, 2),
+            declared("Ledger", path, 2),
+            declared("Outer.Ledger", path, 2),
+            declared("Int", SWIFT_INTERFACE, 10),
+        ]);
+
+        let unknown = TypeSignatureOutcome::UnopenedTypeName {
+            reason: UnopenedReason::UnknownSwiftDeclarationScope,
+        };
+        for spelling in ["func f(x: Shop.Ledger)", "func f() -> Shop.Ledger<Int>"] {
+            assert_eq!(
+                swift_normalized_outcome_of(&signature_text(spelling), &traced, None),
+                unknown,
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            swift_normalized_outcome_of(
+                &signature_text("func f()"),
+                &traced,
+                Some(&SwiftEnclosingType::new("Shop.Ledger"))
+            ),
+            unknown
+        );
+        let plain = swift_signature("func f(x: Ledger)", &traced);
+        let member = swift_signature("func f(x: Outer<Int>.Ledger)", &traced);
+        assert!(!member.is_unifiable_with(&plain));
     }
 
     #[test]

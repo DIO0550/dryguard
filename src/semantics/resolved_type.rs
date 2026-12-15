@@ -19,7 +19,7 @@
 //! **綴りを読む部分は LSP を呼ばない**ので、サーバが無くても確かめられる
 //! (`rules/tdd.md`「`lsp` は『応答を受け取ってから先』を切り出す」)。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,8 +39,8 @@ use crate::syntax::rust_callable::{
     primitive_spelling_of,
 };
 use crate::syntax::swift_callable::{
-    STANDARD_SUGAR_NAMES, SwiftAliasFailure, SwiftAliasSource, SwiftOpenedType,
-    SwiftTypeResolution, file_level_type_positions_of, is_file_level_generated_declaration,
+    STANDARD_SUGAR_NAMES, SwiftAliasSource, SwiftDeclarationScope, SwiftOpenedType,
+    SwiftTypeFailure, SwiftTypeResolution, declaration_scopes_of, generated_declaration_scope,
 };
 use crate::syntax::tree::Grammar;
 use crate::syntax::type_reference::TypeReference;
@@ -210,6 +210,8 @@ pub enum UnopenedReason {
     NoDefinitionSite,
     /// sourcekit-lsp が definition に宣言の場所を答えなかった。
     NoSwiftDefinitionSite,
+    /// Swift の修飾された型名の宣言まで辿れたが、ファイルの直下かを確認できなかった。
+    UnknownSwiftDeclarationScope,
     /// jdtls が definition に宣言の場所を答えず、同じ位置の hover から JDK の `java` パッケージの
     /// 完全修飾名も読めなかった。
     ///
@@ -256,7 +258,7 @@ pub enum UnopenedReason {
     /// 宣言の場所で比べる）・
     /// 型変数を持ちうる宣言の中の宣言・`where` 節を持つ宣言と、ジェネリックな宣言に型引数を
     /// 当てはめられない使い方（数の不一致・境界を持つ宣言に型変数を当てる・具体的な型の関連型）は
-    /// ここに来る（`swift_traced_type_names_of` / `syntax::swift_callable` の `SwiftAliasFailure`）。
+    /// ここに来る（`swift_traced_type_names_of` / `syntax::swift_callable` の `SwiftTypeFailure`）。
     ///
     /// **サーバは右辺を返している。** 開けないのは dryguard 側の都合（型引数の当てはめが
     /// 要るライフタイム・const 引数や未対応の型構文など）なので、開く先が無い `interface` / `class` とは
@@ -524,9 +526,8 @@ pub struct SwiftDeclarationCache {
     generated_interfaces: SwiftGeneratedInterfaces,
     opened: Vec<(DeclarationSite, SwiftOpenedType, usize)>,
     named_sites: HashMap<SwiftUseSite, SwiftNamedSite>,
-    /// 利用者のソースのファイルの直下にある型の宣言の名前の位置。**ファイルごとに 1 回だけ**
-    /// 構文解析する（同じファイルの別の宣言へ辿るたびに読み直さない）。読めないファイルは空。
-    file_level_positions: HashMap<PathBuf, HashSet<SourcePosition>>,
+    /// 確認できた宣言の位置をファイルごとに持つ。読めないファイルや壊れた木も再解析しない。
+    declaration_scopes: HashMap<PathBuf, HashMap<SourcePosition, SwiftDeclarationScope>>,
 }
 
 /// 型名の使用位置。ドキュメントのパスと、型名の位置と、その綴り。
@@ -707,19 +708,16 @@ impl SwiftDeclarationCache {
         let standard = is_swift_standard_library_site(site);
         // 宣言の代わりに生成ファイルの先頭を返すことがある（6.4.2）。同じ型の証拠にしない。
         let at_start = position.line().to_index() == 0 && position.character() == 0;
-        let generated = if standard || at_start {
+        let generated = if at_start {
             None
         } else {
             swift_generated_interface_file_name_of(path)
                 .and_then(|name| self.generated_interfaces.interface_of(path, name))
                 .filter(|interface| interface.contains_declaration_position(position))
         };
-        let generated_file_level = generated.map(|interface| {
-            interface
-                .line_of(position)
-                .is_some_and(|line| is_file_level_generated_declaration(line, position.character()))
-        });
-        let identity = match generated {
+        // 標準ライブラリも入れ子（String.Index など）の判別には生成行を使う。
+        // 宣言自体の識別には、生成先や本文の差を持ち込まない。
+        let identity = match generated.filter(|_| !standard) {
             Some(interface) => format!(
                 "@swift-interface({}, {}, {})",
                 interface.id,
@@ -738,39 +736,45 @@ impl SwiftDeclarationCache {
                 )
             }
         };
-        let file_level = match generated_file_level {
-            Some(file_level) => file_level,
-            None => !standard && !at_start && self.is_file_level_source_site(path, position),
+        let scope = match generated {
+            Some(interface) => interface
+                .line_of(position)
+                .map(|line| generated_declaration_scope(line, position.character()))
+                .unwrap_or(SwiftDeclarationScope::Unknown),
+            None if standard || at_start => SwiftDeclarationScope::Unknown,
+            None => self.source_declaration_scope(path, position),
         };
         SwiftTypeResolution::Declared {
             identity,
             standard,
-            file_level,
+            scope,
         }
     }
 
-    /// 利用者のソースの `path` で、`position` がファイルの直下の型の宣言の名前か。
-    ///
-    /// **`.swiftinterface` は読まない。** 生成インタフェースでないインタフェース（ツールチェーンの
-    /// `Foundation.swiftmodule/...swiftinterface` など）は、definition が型名をそこへ返す形を
-    /// 実測していない。確かめていない形で前の区切りを落とすと別の型を重ねうるので、直下と言わない。
-    fn is_file_level_source_site(&mut self, path: &Path, position: SourcePosition) -> bool {
-        let interface = path
+    /// 生成インタフェース以外の `.swiftinterface` には字下げの規則を適用できない。
+    fn source_declaration_scope(
+        &mut self,
+        path: &Path,
+        position: SourcePosition,
+    ) -> SwiftDeclarationScope {
+        if path
             .extension()
-            .is_some_and(|extension| extension == SWIFT_INTERFACE_EXTENSION);
-        if interface {
-            return false;
+            .is_some_and(|extension| extension == SWIFT_INTERFACE_EXTENSION)
+        {
+            return SwiftDeclarationScope::Unknown;
         }
-        if !self.file_level_positions.contains_key(path) {
-            let positions = self
+        if !self.declaration_scopes.contains_key(path) {
+            let scopes = self
                 .source_of(path)
-                .map(|source| file_level_type_positions_of(&source))
+                .map(|source| declaration_scopes_of(&source))
                 .unwrap_or_default();
-            self.file_level_positions.insert(path.to_owned(), positions);
+            self.declaration_scopes.insert(path.to_owned(), scopes);
         }
-        self.file_level_positions
+        self.declaration_scopes
             .get(path)
-            .is_some_and(|positions| positions.contains(&position))
+            .and_then(|scopes| scopes.get(&position))
+            .copied()
+            .unwrap_or(SwiftDeclarationScope::Unknown)
     }
 }
 
@@ -992,7 +996,7 @@ impl SwiftAliasOpener<'_> {
 
         let right = match alias.opened_with(&|name| resolutions.get(name).cloned()) {
             Ok(right) => right,
-            Err(failure) => return Ok(Err(swift_alias_reason_of(failure))),
+            Err(failure) => return Ok(Err(swift_type_reason_of(failure))),
         };
         self.cache.opened.push((site.clone(), right.clone(), depth));
         Ok(Ok((right, depth)))
@@ -1061,11 +1065,12 @@ fn is_builtin_alias_declaration(line: &str) -> bool {
     }
 }
 
-/// Swift の `typealias` を開けなかった・当てはめられなかったわけを、利用者に出す理由へ直す。
-pub(crate) fn swift_alias_reason_of(failure: SwiftAliasFailure) -> UnopenedReason {
+/// Swift の型名を比較できる形に直せなかったわけを、利用者に出す理由へ直す。
+pub(crate) fn swift_type_reason_of(failure: SwiftTypeFailure) -> UnopenedReason {
     match failure {
-        SwiftAliasFailure::Unopenable => UnopenedReason::UnopenableAlias,
-        SwiftAliasFailure::ExpansionLimit => UnopenedReason::AliasExpansionLimit,
+        SwiftTypeFailure::UnknownDeclarationScope => UnopenedReason::UnknownSwiftDeclarationScope,
+        SwiftTypeFailure::Unopenable => UnopenedReason::UnopenableAlias,
+        SwiftTypeFailure::ExpansionLimit => UnopenedReason::AliasExpansionLimit,
     }
 }
 
@@ -2728,13 +2733,15 @@ done
         );
     }
 
-    /// 宣言の場所を引いた答えが、ファイルの直下の宣言と言うか。
-    fn is_file_level(cache: &mut SwiftDeclarationCache, site: &DeclarationSite) -> bool {
-        let SwiftTypeResolution::Declared { file_level, .. } = cache.declared_resolution_of(site)
-        else {
+    /// 宣言の場所を引いた答えで、末尾の名前がどこに宣言されていたか。
+    fn scope_of(
+        cache: &mut SwiftDeclarationCache,
+        site: &DeclarationSite,
+    ) -> SwiftDeclarationScope {
+        let SwiftTypeResolution::Declared { scope, .. } = cache.declared_resolution_of(site) else {
             panic!("宣言の場所は Declared になる");
         };
-        file_level
+        scope
     }
 
     const NESTING_SOURCE: &str =
@@ -2757,8 +2764,31 @@ done
             "  public struct ",
         );
 
-        assert!(is_file_level(&mut cache, &top));
-        assert!(!is_file_level(&mut cache, &nested));
+        assert_eq!(scope_of(&mut cache, &top), SwiftDeclarationScope::FileLevel);
+        assert_eq!(scope_of(&mut cache, &nested), SwiftDeclarationScope::Nested);
+    }
+
+    #[test]
+    fn test_swift_standard_generated_interface_preserves_nested_scope_and_identity() {
+        let fixture = SwiftInterfaceFixtures::new("swift-standard-nested");
+        let mut cache = SwiftDeclarationCache::default();
+        let index = |directory, extra: &str| {
+            let source =
+                format!("public struct String {{\n  public struct Index {{}}\n}}\n{extra}");
+            fixture.site(
+                &format!("sourcekit-lsp/GeneratedInterfaces/{directory}/Swift.swiftinterface"),
+                Some(&source),
+                2,
+                "  public struct ",
+            )
+        };
+        let first = index(1, "");
+        let second = index(2, "public struct Int {}\n");
+        assert_eq!(scope_of(&mut cache, &first), SwiftDeclarationScope::Nested);
+        assert_eq!(
+            cache.declared_resolution_of(&first),
+            cache.declared_resolution_of(&second)
+        );
     }
 
     #[test]
@@ -2769,12 +2799,33 @@ done
         let top = fixture.site("Sources/Shop/Ledger.swift", Some(source), 1, "struct ");
         let nested = fixture.site("Sources/Shop/Ledger.swift", None, 2, "    struct ");
 
-        assert!(is_file_level(&mut cache, &top));
-        assert!(!is_file_level(&mut cache, &nested));
+        assert_eq!(scope_of(&mut cache, &top), SwiftDeclarationScope::FileLevel);
+        assert_eq!(scope_of(&mut cache, &nested), SwiftDeclarationScope::Nested);
     }
 
     #[test]
-    fn test_swift_toolchain_interface_declaration_is_not_file_level() {
+    fn test_swift_unknown_declaration_scope_for_broken_missing_or_unmatched_source() {
+        let fixture = SwiftInterfaceFixtures::new("swift-unknown-scope");
+        let mut cache = SwiftDeclarationCache::default();
+        let broken = fixture.declaration("Broken.swift", Some("struct A {\npublic struct B {}\n"));
+        let missing = fixture.declaration("Missing.swift", None);
+        let inside_name = fixture.site("Valid.swift", Some(NESTING_SOURCE), 2, "public struct D");
+        for site in [broken, missing, inside_name] {
+            assert_eq!(
+                scope_of(&mut cache, &site),
+                SwiftDeclarationScope::Unknown,
+                "{site:?}"
+            );
+        }
+        let valid = fixture.declaration("Valid.swift", None);
+        assert_eq!(
+            scope_of(&mut cache, &valid),
+            SwiftDeclarationScope::FileLevel
+        );
+    }
+
+    #[test]
+    fn test_swift_toolchain_interface_declaration_scope_is_unknown() {
         // 生成インタフェースでない `.swiftinterface` は、字下げなしの宣言でも直下と言わない
         let fixture = SwiftInterfaceFixtures::new("swift-file-level-toolchain");
         let mut cache = SwiftDeclarationCache::default();
@@ -2785,7 +2836,7 @@ done
             "public struct ",
         );
 
-        assert!(!is_file_level(&mut cache, &site));
+        assert_eq!(scope_of(&mut cache, &site), SwiftDeclarationScope::Unknown);
     }
 
     /// 実ファイルで内容の照合と、読めない場所のフォールバックを確かめる。

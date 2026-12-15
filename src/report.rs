@@ -546,6 +546,9 @@ fn unopened_text_of(reason: UnopenedReason) -> &'static str {
         UnopenedReason::NoSwiftDefinitionSite => {
             "測れない (比較に残る型名を開けない: sourcekit-lsp が definition に宣言の場所を答えない)"
         }
+        UnopenedReason::UnknownSwiftDeclarationScope => {
+            "測れない (Swift の修飾された型名の宣言がファイル直下か確認できない)"
+        }
         UnopenedReason::NoJavaDefinitionSite => {
             "測れない (比較に残る型名を開けない: jdtls が definition に宣言の場所を答えない。JDK の java パッケージ以外のソースの無い型（依存ライブラリ）は比べられない)"
         }
@@ -1701,6 +1704,20 @@ mod tests {
             ),
             "rust-src が候補として出る: {text}"
         );
+    }
+
+    #[test]
+    fn test_text_of_unknown_swift_declaration_scope_explains_the_missing_evidence() {
+        let text = text_of_accidental_duplication_with_semantics(
+            TypeSignatureMatch::UnopenedTypeName {
+                reason: UnopenedReason::UnknownSwiftDeclarationScope,
+            },
+            CallerDomainOverlap::NoReferences,
+        );
+
+        assert!(text.contains(
+            "型シグネチャ: 測れない (Swift の修飾された型名の宣言がファイル直下か確認できない) → どちらでもない"
+        ), "{text}");
     }
 
     #[test]
