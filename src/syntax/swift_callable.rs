@@ -406,7 +406,6 @@ impl SwiftAliasSource {
     /// # Errors
     ///
     /// 右辺を読めない・右辺の中の `typealias` を開けないとき（[`SwiftTypeFailure::Unopenable`]）、
-    /// 右辺の修飾を判別できないとき（[`SwiftTypeFailure::UnknownDeclarationScope`]）、
     /// 開いた右辺が展開の上限を超えたとき（[`SwiftTypeFailure::ExpansionLimit`]）。
     pub(crate) fn opened_with(
         &self,
@@ -436,6 +435,7 @@ impl SwiftAliasSource {
         if let Some(failure) = reader.type_failure {
             return Err(failure);
         }
+        // 右辺の確認不能な修飾も型と一緒に運ぶ。別名自体が未使用の型引数になりうる。
         if opened.shape().node_count > MAXIMUM_SWIFT_ALIAS_SIZE {
             return Err(SwiftTypeFailure::ExpansionLimit);
         }
@@ -814,7 +814,11 @@ impl MetatypeSuffix {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum SwiftType {
     /// 名前で書かれた型。パスの区切りごとに型引数を持つ（`Outer<Int>.Inner`）。
-    Named(Vec<(String, Vec<SwiftType>)>),
+    Named {
+        path: Vec<(String, Vec<SwiftType>)>,
+        /// `Const<Shop.Ledger>` の型引数は展開で消えうる。比較に残る型だけで失敗を決める。
+        unknown_qualifier: bool,
+    },
     /// 関数が束縛した型変数。番号は出現順。
     Parameter(usize),
     /// 型変数の関連型（`T.Element`）。
@@ -848,23 +852,33 @@ enum SwiftType {
 
 #[derive(Clone, Copy)]
 struct SwiftTypeShape {
+    has_unknown_qualifier: bool,
     node_count: usize,
     depth: usize,
 }
 
 impl SwiftTypeShape {
     const LEAF: Self = Self {
+        has_unknown_qualifier: false,
         node_count: 1,
         depth: 1,
     };
 
     fn include_child(&mut self, child: Self) {
+        self.has_unknown_qualifier |= child.has_unknown_qualifier;
         self.node_count = self.node_count.saturating_add(child.node_count);
         self.depth = self.depth.max(child.depth + 1);
     }
 }
 
 impl SwiftType {
+    fn named(path: Vec<(String, Vec<SwiftType>)>) -> Self {
+        Self::Named {
+            path,
+            unknown_qualifier: false,
+        }
+    }
+
     fn into_existential(self) -> Self {
         match self {
             Self::Existential(_) => self,
@@ -872,7 +886,7 @@ impl SwiftType {
         }
     }
 
-    /// この型を形作るノードの数と、最も深いノードまでの深さ（自分を含む）。
+    /// この型のノード数と深さ（自分を含む）、判別できない修飾が残るか。
     fn shape(&self) -> SwiftTypeShape {
         self.shape_with(&|_| SwiftTypeShape::LEAF)
     }
@@ -880,11 +894,18 @@ impl SwiftType {
     /// 型変数に `parameter_shape` のノード数と深さを当て、展開後の形を組み立てずに測る。
     fn shape_with(&self, parameter_shape: &dyn Fn(usize) -> SwiftTypeShape) -> SwiftTypeShape {
         let mut shape = SwiftTypeShape::LEAF;
+        shape.has_unknown_qualifier = matches!(
+            self,
+            Self::Named {
+                unknown_qualifier: true,
+                ..
+            }
+        );
         let mut include = |child: &Self| shape.include_child(child.shape_with(parameter_shape));
         match self {
             Self::Parameter(index) => return parameter_shape(*index),
             Self::Member(..) => {}
-            Self::Named(path) => path
+            Self::Named { path, .. } => path
                 .iter()
                 .flat_map(|(_, arguments)| arguments)
                 .for_each(&mut include),
@@ -916,7 +937,7 @@ impl SwiftType {
     fn has_type_variable(&self) -> bool {
         match self {
             Self::Parameter(_) | Self::Member(..) => true,
-            Self::Named(path) => path
+            Self::Named { path, .. } => path
                 .iter()
                 .flat_map(|(_, arguments)| arguments)
                 .any(Self::has_type_variable),
@@ -958,8 +979,13 @@ impl SwiftType {
                 }
                 _ => return None,
             },
-            Self::Named(path) => Self::Named(
-                path.iter()
+            Self::Named {
+                path,
+                unknown_qualifier,
+            } => Self::Named {
+                unknown_qualifier: *unknown_qualifier,
+                path: path
+                    .iter()
                     .map(|(segment, segment_arguments)| {
                         let substituted = segment_arguments
                             .iter()
@@ -968,14 +994,14 @@ impl SwiftType {
                         Some((segment.clone(), substituted))
                     })
                     .collect::<Option<Vec<_>>>()?,
-            ),
+            },
             Self::Metatype(wrapped) => {
                 let base = wrapped.substituted(arguments)?;
                 // `T.Type` にプロトコルの `P` や `P.Type` を代入すると `.Protocol` の形になる。
                 // 宣言位置だけではプロトコルを識別できず、合成型もこの判定では扱わない。
                 let uncertain_base = matches!(
                     base,
-                    Self::Named(_) | Self::Metatype(_) | Self::Composition(_)
+                    Self::Named { .. } | Self::Metatype(_) | Self::Composition(_)
                 );
                 if matches!(wrapped.as_ref(), Self::Parameter(_)) && uncertain_base {
                     return None;
@@ -1034,14 +1060,19 @@ impl SwiftType {
         let each = |wrapped: Box<Self>| Box::new(wrapped.without_plain_any());
         match self {
             Self::Parameter(_) | Self::Member(..) => self,
-            Self::Named(path) => Self::Named(
-                path.into_iter()
+            Self::Named {
+                path,
+                unknown_qualifier,
+            } => Self::Named {
+                unknown_qualifier,
+                path: path
+                    .into_iter()
                     .map(|(segment, arguments)| {
                         let arguments = arguments.into_iter().map(Self::without_plain_any);
                         (segment, arguments.collect())
                     })
                     .collect(),
-            ),
+            },
             Self::Metatype(base) => Self::Metatype(Box::new(match *base {
                 Self::Existential(wrapped) => Self::Existential(each(wrapped)),
                 base => base.without_plain_any(),
@@ -1087,8 +1118,13 @@ impl SwiftType {
         match self {
             Self::Parameter(index) => Self::Parameter(renumber(index)),
             Self::Member(index, members) => Self::Member(renumber(index), members),
-            Self::Named(path) => Self::Named(
-                path.into_iter()
+            Self::Named {
+                path,
+                unknown_qualifier,
+            } => Self::Named {
+                unknown_qualifier,
+                path: path
+                    .into_iter()
                     .map(|(segment, arguments)| {
                         let arguments = arguments
                             .into_iter()
@@ -1097,7 +1133,7 @@ impl SwiftType {
                         (segment, arguments)
                     })
                     .collect(),
-            ),
+            },
             Self::Metatype(wrapped) => Self::Metatype(Box::new(wrapped.renumbered(renumber))),
             Self::Optional(wrapped) => Self::Optional(Box::new(wrapped.renumbered(renumber))),
             Self::ImplicitlyUnwrapped(wrapped) => {
@@ -1258,7 +1294,24 @@ impl SwiftCallable {
 
     /// 宣言を辿った型名を比較できる形に直せなかったとき、そのわけ。
     pub(crate) fn type_failure(&self) -> Option<SwiftTypeFailure> {
-        self.type_failure
+        if self.type_failure.is_some() {
+            return self.type_failure;
+        }
+        // 当てはめで消えた型引数を数えない。レシーバと境界も展開後の形で見る。
+        let retains_unknown_qualifier = self
+            .parameters
+            .iter()
+            .map(|parameter| &parameter.value)
+            .chain([&self.value_type])
+            .chain(&self.receiver)
+            .chain(self.receiver_constraints.iter().map(|(_, _, right)| right))
+            .chain(
+                self.constraints
+                    .iter()
+                    .flat_map(|(left, _, right)| [left, right]),
+            )
+            .any(|value| value.shape().has_unknown_qualifier);
+        retains_unknown_qualifier.then_some(SwiftTypeFailure::UnknownDeclarationScope)
     }
 }
 
@@ -1865,7 +1918,7 @@ impl<'source> SwiftSpelling<'source> {
         };
         if head == SELF_TYPE {
             self.refers_to_self = true;
-            return SwiftType::Named(path);
+            return SwiftType::named(path);
         }
         if head_arguments.is_empty() && self.declared.contains(head) {
             let index = self.parameter_index_of(head);
@@ -1895,30 +1948,28 @@ impl<'source> SwiftSpelling<'source> {
         }
         self.type_names.insert(name);
         match resolution {
-            None => SwiftType::Named(path),
+            None => SwiftType::named(path),
             Some(SwiftTypeResolution::Declared {
                 identity,
                 standard,
                 scope,
             }) => {
                 let mut path = path;
-                match is_module_qualified(&path, standard, scope) {
-                    Ok(true) => {
-                        path.drain(..path.len() - 1);
-                    }
-                    Ok(false) => {}
-                    Err(failure) => {
-                        self.type_failure.get_or_insert(failure);
-                    }
+                let qualifier = qualifier_of(&path, standard, scope);
+                if qualifier == SwiftQualifier::Module {
+                    path.drain(..path.len() - 1);
                 }
-                SwiftType::Named(declared_path_of(identity, path))
+                SwiftType::Named {
+                    path: declared_path_of(identity, path),
+                    unknown_qualifier: qualifier == SwiftQualifier::Unknown,
+                }
             }
             Some(SwiftTypeResolution::Opened(opened)) => {
                 match self.substituted(&opened, &path, numbered_before) {
                     Ok(applied) => applied,
                     Err(failure) => {
                         self.type_failure.get_or_insert(failure);
-                        SwiftType::Named(path)
+                        SwiftType::named(path)
                     }
                 }
             }
@@ -2080,38 +2131,42 @@ impl<'source> SwiftSpelling<'source> {
     }
 }
 
-/// 末尾より前の区切りがすべてモジュールか。
+/// 比較する型のパスで、末尾より前の区切りをどう扱うか。
+#[derive(PartialEq, Eq)]
+enum SwiftQualifier {
+    Module,
+    Retained,
+    Unknown,
+}
+
+/// モジュールの修飾だけを落とし、無修飾の名前や囲む型はそのままにする。
 ///
 /// ファイル直下の型に限れば、前の区切りは囲む型ではありえない。モジュール名とは照合しない。
 /// `Foundation.Date` の宣言は再輸出元の `FoundationEssentials` にあるため（sourcekit-lsp 6.4.2）。
 /// 入れ子の修飾を落とすと、同じ `associatedtype` を指す `IntBag.Element` と `StrBag.Element` が重なる。
-///
-/// # Errors
-///
-/// 修飾を落とすかが宣言の位置づけで決まり、その位置づけを確認できなかったとき。
-fn is_module_qualified(
+fn qualifier_of(
     path: &[(String, Vec<SwiftType>)],
     standard: bool,
     scope: SwiftDeclarationScope,
-) -> Result<bool, SwiftTypeFailure> {
+) -> SwiftQualifier {
     let Some((_, front)) = path.split_last() else {
-        return Ok(false);
+        return SwiftQualifier::Retained;
     };
     // 型引数を取る区切りはモジュールではない。
     let possible_module =
         !front.is_empty() && front.iter().all(|(_, arguments)| arguments.is_empty());
     if !possible_module {
-        return Ok(false);
+        return SwiftQualifier::Retained;
     }
     // 標準ライブラリへ辿れた Swift.X は、ツールチェーンの宣言を読まずに判断できる。
     let swift_module = standard && is_standard_module_qualified(path);
     if swift_module {
-        return Ok(true);
+        return SwiftQualifier::Module;
     }
     match scope {
-        SwiftDeclarationScope::FileLevel => Ok(true),
-        SwiftDeclarationScope::Nested => Ok(false),
-        SwiftDeclarationScope::Unknown => Err(SwiftTypeFailure::UnknownDeclarationScope),
+        SwiftDeclarationScope::FileLevel => SwiftQualifier::Module,
+        SwiftDeclarationScope::Nested => SwiftQualifier::Retained,
+        SwiftDeclarationScope::Unknown => SwiftQualifier::Unknown,
     }
 }
 
@@ -2126,7 +2181,7 @@ fn is_standard_module_qualified(path: &[(String, Vec<SwiftType>)]) -> bool {
 }
 
 /// 名前のパスの末尾の名前を、宣言の場所の綴りに置き換える。前の区切りは
-/// [`is_module_qualified`] でモジュールと確認できた分だけがすでに取り除かれている。
+/// [`qualifier_of`] でモジュールと確認できた分だけがすでに取り除かれている。
 ///
 /// **Why**: 尋ねるのは末尾の名前の位置で、宣言の場所が決まるのは末尾だけ。
 fn declared_path_of(
@@ -3435,16 +3490,22 @@ mod tests {
 
     #[test]
     fn test_unknown_declaration_scope_is_propagated_from_an_alias_right_side() {
-        let alias = alias_at("typealias Book = Shop.Ledger", 1, "typealias ").expect("読める宣言");
         let ledger = SwiftTypeResolution::Declared {
             identity: "Ledger@shop".to_owned(),
             standard: false,
             scope: SwiftDeclarationScope::Unknown,
         };
+        let book = opened("Shop.Ledger", &[("Shop.Ledger", ledger)]);
+        let int = standard_at("@Int");
+        let constant = opened_declaration("typealias Const<X> = Int", &[("Int", int.clone())]);
+        let table = [("Book", book), ("Const", constant), ("Int", int)];
         assert_eq!(
-            alias.opened_with(&resolving(&[("Shop.Ledger", ledger)])),
-            Err(SwiftTypeFailure::UnknownDeclarationScope)
+            resolved_callable_of("func f(x: Book)", &table).type_failure(),
+            Some(SwiftTypeFailure::UnknownDeclarationScope)
         );
+        let discarded = resolved_callable_of("func f(x: Const<Book>)", &table);
+        assert_eq!(discarded.type_failure(), None);
+        assert_eq!(discarded, resolved_callable_of("func f(x: Int)", &table));
     }
 
     #[test]
@@ -4002,6 +4063,45 @@ mod tests {
             through_alias,
             resolved_callable_of("func g<T, U>(x: (T, U)) -> T", &table)
         );
+    }
+
+    #[test]
+    fn test_unknown_scope_matters_only_in_retained_alias_arguments() {
+        let int = standard_at("@Int");
+        let constant = opened_declaration("typealias Const<X> = Int", &[("Int", int.clone())]);
+        let second = opened_declaration("typealias Second<X, Y> = Y", &[]);
+        let ledger = SwiftTypeResolution::Declared {
+            identity: "Ledger@shop".to_owned(),
+            standard: false,
+            scope: SwiftDeclarationScope::Unknown,
+        };
+        let table = [
+            ("Const", constant),
+            ("Second", second),
+            ("Int", int),
+            ("Shop.Ledger", ledger),
+        ];
+        let plain = resolved_callable_of("func f(x: Int)", &table);
+        for spelling in [
+            "func f(x: Const<Shop.Ledger>)",
+            "func f(x: Second<[Shop.Ledger], Int>)",
+            "func f(x: Const<Second<Int, Shop.Ledger>>)",
+        ] {
+            let callable = resolved_callable_of(spelling, &table);
+            assert_eq!(callable.type_failure(), None, "{spelling}");
+            assert_eq!(callable, plain, "{spelling}");
+        }
+        for spelling in [
+            "func f(x: Second<Int, [Shop.Ledger]>)",
+            "func f(x: Shop.Ledger, y: Const<Shop.Ledger>)",
+        ] {
+            let callable = resolved_callable_of(spelling, &table);
+            assert_eq!(
+                callable.type_failure(),
+                Some(SwiftTypeFailure::UnknownDeclarationScope),
+                "{spelling}"
+            );
+        }
     }
 
     #[test]

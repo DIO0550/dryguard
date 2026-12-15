@@ -386,7 +386,7 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 `AnyObject` と `any AnyObject` は、ほかのプロトコルの `P` と `any P` と同じく重なる（下の「Swift の `any` は…」）。
 `Swift.AnyObject` は標準ライブラリの宣言へ辿れたときモジュールの区切りを落とすので、`AnyObject` と重なる。
 **標準ライブラリ以外のモジュールで修飾した型名（`Foundation.Date` / `Shop.Ledger`）は、末尾がファイルの直下の型の宣言へ
-辿れたときだけ前の区切りを落とす**（`syntax::swift_callable` の `is_module_qualified`）。型のメンバーとして解決した名前の宣言は
+辿れたときだけ前の区切りを落とす**（`syntax::swift_callable` の `qualifier_of`）。型のメンバーとして解決した名前の宣言は
 型の中にあるので、直下へ辿れたなら前の区切りはモジュールに限られる。モジュール名とは照合しない（sourcekit-lsp 6.4.2 は
 `Foundation.Date` の definition に再輸出元の `FoundationEssentials.swiftinterface` を返す）。
 宣言の位置づけ（`SwiftDeclarationScope`）はファイル直下・入れ子・確認不能に分ける。利用者のソースは
@@ -396,6 +396,8 @@ UTF-16 の宣言位置で比べる（#522）。sourcekit-lsp 6.4.2 は、同じ 
 壊れた木・読めないファイル・生成されたもの以外の `.swiftinterface`・宣言と照合できない位置では、
 **修飾を外せるか決められないときだけ** `UnknownSwiftDeclarationScope` で「測れない」とする
 （JSON の `unopened` は `unknown-swift-declaration-scope`）。`typealias` の右辺とレシーバにも適用する。
+確認不能の印は型に持たせ、展開後に残る型だけを調べる。`typealias Const<X> = Int` なら
+`Const<Shop.Ledger>` から `Shop.Ledger` が消えるので、宣言が直下か分からなくても `Int` と比較できる。
 無修飾の名前はそのまま比べ、前の区切りに型引数があればその区切りを残す。標準ライブラリへ辿れた
 `Swift.X` は直下かの確認を要しない。入れ子と確認できた `Holder.Inner` と `Inner` が重ならない偽陰性は残る。
 
