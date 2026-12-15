@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::codebase::{source_of, swift_package_manifests_at};
+use crate::codebase::SourceTree;
 use crate::line_number::LineNumber;
 use crate::syntax::rust_test_scope::RustTestScopes;
 use crate::syntax::swift_package::SwiftTestTarget;
@@ -84,12 +84,20 @@ impl std::error::Error for ReferenceSourceError {}
 /// 同じファイルから別のチャンクへの参照が返っても、読み込みと構文解析は繰り返さない。
 #[derive(Debug, Default)]
 pub struct ReferenceSources {
+    source_tree: SourceTree,
     rust: HashMap<PathBuf, Result<RustTestScopes, ReferenceSourceError>>,
     swift: HashMap<PathBuf, Result<bool, ReferenceSourceError>>,
     swift_test_targets: SwiftTestTargetsByDirectory,
 }
 
 impl ReferenceSources {
+    pub(crate) fn new(source_tree: SourceTree) -> Self {
+        Self {
+            source_tree,
+            ..Self::default()
+        }
+    }
+
     /// テスト内の Rust・Swift の参照を除いたパス。重複は参照の件数として残す。
     ///
     /// # Errors
@@ -129,11 +137,15 @@ impl ReferenceSources {
         self.swift
             .entry(path.to_path_buf())
             .or_insert_with(|| {
-                let source = source_of(path).map_err(|_| ReferenceSourceError::Unreadable {
-                    path: path.to_path_buf(),
+                let source = self.source_tree.semantic_source_of(path).map_err(|_| {
+                    ReferenceSourceError::Unreadable {
+                        path: path.to_path_buf(),
+                    }
                 })?;
                 let imports_test_framework = imports_swift_test_framework(&source);
-                if imports_test_framework == Ok(true) || self.swift_test_targets.contains(path) {
+                let is_test = imports_test_framework == Ok(true)
+                    || self.swift_test_targets.contains(path, &self.source_tree);
+                if is_test {
                     return Ok(true);
                 }
                 imports_test_framework.map_err(|unreadable| match unreadable {
@@ -161,8 +173,10 @@ impl ReferenceSources {
     ) -> Result<bool, ReferenceSourceError> {
         let path = reference.path();
         let scopes = self.rust.entry(path.to_path_buf()).or_insert_with(|| {
-            let source = source_of(path).map_err(|_| ReferenceSourceError::Unreadable {
-                path: path.to_path_buf(),
+            let source = self.source_tree.semantic_source_of(path).map_err(|_| {
+                ReferenceSourceError::Unreadable {
+                    path: path.to_path_buf(),
+                }
             })?;
             RustTestScopes::from_source(source).ok_or_else(|| ReferenceSourceError::Unparsable {
                 path: path.to_path_buf(),
@@ -185,7 +199,7 @@ struct SwiftTestTargetsByDirectory {
 }
 
 impl SwiftTestTargetsByDirectory {
-    fn contains(&mut self, path: &Path) -> bool {
+    fn contains(&mut self, path: &Path, sources: &SourceTree) -> bool {
         let Some(directory) = path.parent() else {
             return false;
         };
@@ -197,7 +211,7 @@ impl SwiftTestTargetsByDirectory {
                     return Some(Arc::clone(layouts));
                 }
                 visited.push(ancestor);
-                match swift_package_manifests_at(ancestor) {
+                match sources.swift_package_manifests_at(ancestor) {
                     Ok(Some(manifests)) => Some(
                         manifests
                             .iter()
@@ -346,6 +360,7 @@ mod tests {
     use super::*;
     use std::path::Path;
 
+    use crate::codebase::source_of;
     use crate::lsp::UriPathError;
     use crate::test_support::declarations_of;
 
@@ -548,6 +563,38 @@ mod tests {
     }
 
     #[test]
+    fn test_staged_semantics_uses_swift_imports_and_all_index_manifests() {
+        let root = crate::test_support::repository_path("src");
+        let sources = SourceTree::staged_fixture(
+            &root,
+            &[
+                (
+                    "Package.swift",
+                    br#"let package = Package(name: "Shop", targets: [
+                .testTarget(name: "ShopTests", exclude: ["Support"]),
+            ])"#,
+                ),
+                (
+                    "Package@swift-6.swift",
+                    br#"let package = Package(name: "Shop", targets: [
+                .testTarget(name: "ShopTests", exclude: ["Production"]),
+            ])"#,
+                ),
+                ("Tests/ShopTests/Helper.swift", b"import Shop"),
+                ("Tests/ShopTests/Production/Run.swift", b"import Shop"),
+                ("Tests/ShopTests/Support/Run.swift", b"import Shop"),
+                ("Shared.swift", b"import XCTest"),
+            ],
+        );
+        let mut references = ReferenceSources::new(sources);
+        let mut is_test = |path: &str| references.is_swift_test_source(&root.join(path)).unwrap();
+        assert!(is_test("Shared.swift"));
+        assert!(is_test("Tests/ShopTests/Helper.swift"));
+        assert!(!is_test("Tests/ShopTests/Production/Run.swift"));
+        assert!(!is_test("Tests/ShopTests/Support/Run.swift"));
+    }
+
+    #[test]
     fn test_swift_test_targets_use_the_nearest_manifest_and_share_ancestor_lookups() {
         use std::fs;
 
@@ -588,13 +635,16 @@ let package = Package(name: "Shop", targets: [
             )]));
 
         let mut targets = SwiftTestTargetsByDirectory::default();
-        let outer_test = targets.contains(&test_target.join("Helpers/One.swift"));
-        let nested_source = targets.contains(&nested.join("Source.swift"));
-        let shared_source = targets.contains(&versioned.join("Tests/ShopTests/One.swift"));
-        let versioned_source =
-            targets.contains(&versioned.join("Tests/ShopTests/Production/Two.swift"));
+        let sources = &SourceTree::WorkTree;
+        let outer_test = targets.contains(&test_target.join("Helpers/One.swift"), sources);
+        let nested_source = targets.contains(&nested.join("Source.swift"), sources);
+        let shared_source = targets.contains(&versioned.join("Tests/ShopTests/One.swift"), sources);
+        let versioned_source = targets.contains(
+            &versioned.join("Tests/ShopTests/Production/Two.swift"),
+            sources,
+        );
         fs::remove_file(outer_manifest).expect("外側のマニフェストを消せる");
-        let cached_outer_test = targets.contains(&test_target.join("Other/Two.swift"));
+        let cached_outer_test = targets.contains(&test_target.join("Other/Two.swift"), sources);
         fs::remove_dir_all(root).expect("テスト用のディレクトリを片付けられる");
 
         assert!(outer_test, "外側のマニフェストで所属を確認できる");

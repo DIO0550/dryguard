@@ -49,7 +49,7 @@ const UNENCODED_PUNCTUATION: &[u8] = b"-._~!$&'()*+,;=:@";
 /// # Errors
 ///
 /// 空のパスを渡されたとき、カレントディレクトリを読めないとき。
-pub(super) fn absolute_path_of(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn absolute_path_of(path: &Path) -> io::Result<PathBuf> {
     let absolute = std::path::absolute(path)?;
     let mut folded = PathBuf::new();
 

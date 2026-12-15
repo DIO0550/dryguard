@@ -24,6 +24,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::codebase::SourceTree;
 use crate::codebase::source_of;
 use crate::lsp::{
     ClientError, DeclarationSite, DeclarationSiteOutcome, HoverOutcome, ImplementationOutcome,
@@ -518,6 +519,7 @@ const SWIFT_STANDARD_LIBRARY_MODULE: &str = "Swift";
 /// サーバに見せたワークスペースで決まる。持ち主は `pipeline`。
 #[derive(Debug, Default)]
 pub struct SwiftDeclarationCache {
+    source_tree: SourceTree,
     sources: HashMap<PathBuf, Result<String, UnopenedReason>>,
     generated_interfaces: SwiftGeneratedInterfaces,
     opened: Vec<(DeclarationSite, SwiftOpenedType, usize)>,
@@ -529,9 +531,7 @@ pub struct SwiftDeclarationCache {
 
 /// 型名の使用位置。ドキュメントのパスと、型名の位置と、その綴り。
 ///
-/// **綴りもキーに入れる。** `check --diff --staged` では使用側を index の版、宣言側を作業ツリーの
-/// 版で読むので、同じパスの同じ位置に別の名前が書かれた 2 つの版から尋ねうる。位置だけで引くと、
-/// 片方の型名に、もう片方の型名の答えを黙って返す。
+/// **綴りもキーに入れる。** 同じ位置に別の名前を問い合わせたとき、先の名前の答えを流用しない。
 type SwiftUseSite = (std::path::PathBuf, SourcePosition, String);
 
 /// 型名の使用位置を definition と hover で尋ねた答え。宣言の場所と、それがエイリアスか。
@@ -641,6 +641,13 @@ fn swift_generated_interface_file_name_of(path: &Path) -> Option<&OsStr> {
 }
 
 impl SwiftDeclarationCache {
+    pub(crate) fn new(source_tree: SourceTree) -> Self {
+        Self {
+            source_tree,
+            ..Self::default()
+        }
+    }
+
     /// 宣言側のソース。読めなければその理由（何度尋ねても同じなので覚える）。
     fn source_of(&mut self, path: &Path) -> Result<String, UnopenedReason> {
         if let Some(file_name) = swift_generated_interface_file_name_of(path) {
@@ -653,7 +660,9 @@ impl SwiftDeclarationCache {
         self.sources
             .entry(path.to_owned())
             .or_insert_with(|| {
-                source_of(path).map_err(|_| UnopenedReason::UnreadableDeclaringDocument)
+                self.source_tree
+                    .semantic_source_of(path)
+                    .map_err(|_| UnopenedReason::UnreadableDeclaringDocument)
             })
             .clone()
     }
@@ -1234,6 +1243,7 @@ type ClosedTargetSite = (std::path::PathBuf, SourcePosition);
 /// ワークスペースで決まる。持ち主は `pipeline` の、セッション 1 つに 1 回の問い合わせの手順。
 #[derive(Debug, Default)]
 pub struct RustDeclarationCache {
+    source_tree: SourceTree,
     sources: HashMap<std::path::PathBuf, Result<String, UnopenedReason>>,
     candidates: HashMap<std::path::PathBuf, Vec<RustImplCandidate>>,
     targets: HashMap<std::path::PathBuf, Vec<RustImplTarget>>,
@@ -1260,12 +1270,21 @@ struct SupertraitOwner {
 }
 
 impl RustDeclarationCache {
+    pub(crate) fn new(source_tree: SourceTree) -> Self {
+        Self {
+            source_tree,
+            ..Self::default()
+        }
+    }
+
     /// 宣言側のソース。読めなかった理由もファイルごとに 1 回だけ覚える。
     fn source_of(&mut self, path: &std::path::Path) -> Result<String, UnopenedReason> {
         self.sources
             .entry(path.to_owned())
             .or_insert_with(|| {
-                source_of(path).map_err(|_| UnopenedReason::UnreadableDeclaringDocument)
+                self.source_tree
+                    .semantic_source_of(path)
+                    .map_err(|_| UnopenedReason::UnreadableDeclaringDocument)
             })
             .clone()
     }
@@ -2496,6 +2515,28 @@ fn declared_type_of(declared: &str) -> DeclaredAlias {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_staged_semantics_reads_rust_and_swift_declarations_from_the_index() {
+        let root = crate::test_support::repository_path("src");
+        let sources = SourceTree::staged_fixture(
+            &root,
+            &[
+                ("lib.rs", b"pub type Amount = u32;"),
+                ("Shop.swift", b"typealias Price = Int"),
+            ],
+        );
+        let mut rust = RustDeclarationCache::new(sources.clone());
+        let mut swift = SwiftDeclarationCache::new(sources);
+        assert_eq!(
+            rust.source_of(&root.join("lib.rs")).unwrap(),
+            "pub type Amount = u32;"
+        );
+        assert_eq!(
+            swift.source_of(&root.join("Shop.swift")).unwrap(),
+            "typealias Price = Int"
+        );
+    }
 
     fn answered(text: &str) -> HoverOutcome {
         let Some(text) = SignatureText::new(text.to_owned()) else {
