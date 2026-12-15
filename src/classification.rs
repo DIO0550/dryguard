@@ -1858,6 +1858,7 @@ mod tests {
                 UnopenedReason::NoDeclarationSite,
                 UnopenedReason::NoDefinitionSite,
                 UnopenedReason::NoSwiftDefinitionSite,
+                UnopenedReason::UnknownSwiftDeclarationScope,
                 UnopenedReason::NoJavaDefinitionSite,
                 UnopenedReason::UnreadableTypeDefinition,
                 UnopenedReason::UnreadableDefinition,

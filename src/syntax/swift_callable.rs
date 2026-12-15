@@ -16,7 +16,7 @@
 //! （`rules/architecture.md`「依存方向のルール」）。型名ごとに宣言まで辿った答え
 //! （[`SwiftTypeResolution`]）は呼び出し側が渡す。
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use tree_sitter::Node;
 
@@ -177,9 +177,20 @@ const MAXIMUM_SWIFT_ALIAS_SIZE: usize = 4096;
 /// 型を読み取り、組み立てるときの深さの上限。比較・展開・破棄が消費するスタックを抑える。
 const MAXIMUM_SWIFT_TYPE_DEPTH: usize = 64;
 
-/// `typealias` を開けなかった・当てはめられなかったわけ。
+/// 型名の前の区切りがモジュールかを判断するための、末尾の宣言の位置づけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SwiftAliasFailure {
+pub(crate) enum SwiftDeclarationScope {
+    FileLevel,
+    Nested,
+    /// 宣言の位置を確認できない。修飾の無い名前は宣言の場所だけで比較できる。
+    Unknown,
+}
+
+/// 宣言を辿った型名を比較できる形に直せなかったわけ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwiftTypeFailure {
+    /// 修飾がモジュールか、囲む型かを区別できない。
+    UnknownDeclarationScope,
     /// 開けない右辺・当てはめられない型引数（数の不一致・前の区切りの型引数・境界を持つ宣言に
     /// 型変数を当てる・具体的な型の関連型）。
     Unopenable,
@@ -195,12 +206,12 @@ pub(crate) enum SwiftAliasFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SwiftTypeResolution {
     /// 宣言まで辿れた型。`identity` は宣言の場所から作った綴り、`standard` はその宣言が
-    /// 標準ライブラリにあるか（省略形と重ねてよいか）、`file_level` はその宣言がファイルの
+    /// 標準ライブラリにあるか（省略形と重ねてよいか）、`scope` はその宣言がファイルの
     /// 直下にあるか（パスで書いた型名の前の区切りがモジュールに限られるか）。
     Declared {
         identity: String,
         standard: bool,
-        file_level: bool,
+        scope: SwiftDeclarationScope,
     },
     /// `typealias` を開いた右辺。ジェネリックな宣言なら、使用側の型引数を当てはめる前の形。
     Opened(SwiftOpenedType),
@@ -230,14 +241,14 @@ impl SwiftOpenedType {
         &self,
         arguments: &[SwiftType],
         maximum_depth: usize,
-    ) -> Result<SwiftType, SwiftAliasFailure> {
+    ) -> Result<SwiftType, SwiftTypeFailure> {
         if arguments.len() != self.arity {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         }
         let applied_to_variables = arguments.iter().any(SwiftType::has_type_variable);
         let inferred_requirements = self.bounded && applied_to_variables;
         if inferred_requirements {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         }
         // 型パラメータへの代入を計測値で先に行う。展開する型を複製するのは上限の確認後。
         let argument_shapes: Vec<_> = arguments.iter().map(SwiftType::shape).collect();
@@ -248,14 +259,14 @@ impl SwiftOpenedType {
                 .unwrap_or(SwiftTypeShape::LEAF)
         });
         if shape.node_count > MAXIMUM_SWIFT_ALIAS_SIZE || shape.depth > maximum_depth {
-            return Err(SwiftAliasFailure::ExpansionLimit);
+            return Err(SwiftTypeFailure::ExpansionLimit);
         }
         if self.arity == 0 {
             return Ok(self.value.clone());
         }
         self.value
             .substituted(arguments)
-            .ok_or(SwiftAliasFailure::Unopenable)
+            .ok_or(SwiftTypeFailure::Unopenable)
     }
 }
 
@@ -394,38 +405,39 @@ impl SwiftAliasSource {
     ///
     /// # Errors
     ///
-    /// 右辺を読めない・右辺の中の `typealias` を開けないとき（[`SwiftAliasFailure::Unopenable`]）、
-    /// 開いた右辺が展開の上限を超えたとき（[`SwiftAliasFailure::ExpansionLimit`]）。
+    /// 右辺を読めない・右辺の中の `typealias` を開けないとき（[`SwiftTypeFailure::Unopenable`]）、
+    /// 右辺の修飾を判別できないとき（[`SwiftTypeFailure::UnknownDeclarationScope`]）、
+    /// 開いた右辺が展開の上限を超えたとき（[`SwiftTypeFailure::ExpansionLimit`]）。
     pub(crate) fn opened_with(
         &self,
         resolve: &dyn Fn(&str) -> Option<SwiftTypeResolution>,
-    ) -> Result<SwiftOpenedType, SwiftAliasFailure> {
+    ) -> Result<SwiftOpenedType, SwiftTypeFailure> {
         let wrapped = format!("typealias _ = {}\n", self.right);
         let tree = SyntaxTree::from_source(&wrapped, Grammar::Swift)
-            .map_err(|_| SwiftAliasFailure::Unopenable)?;
+            .map_err(|_| SwiftTypeFailure::Unopenable)?;
         if tree.has_error() {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         }
         let value = tree
             .named_descendants()
             .into_iter()
             .find(|node| node.kind() == TYPEALIAS_KIND)
             .and_then(alias_value_of)
-            .ok_or(SwiftAliasFailure::Unopenable)?;
+            .ok_or(SwiftTypeFailure::Unopenable)?;
         let mut reader = SwiftSpelling::new(&wrapped, resolve);
         // 先に宣言の順で番号を振っておく。右辺の出現順に振ると、`Flip<A, B> = (B, A)` の
         // `B` が 0 番になり、当てはめる型引数を取り違える
         reader.declared.clone_from(&self.type_parameters);
         reader.numbered.clone_from(&self.type_parameters);
-        let opened = reader.type_of(value).ok_or(SwiftAliasFailure::Unopenable)?;
+        let opened = reader.type_of(value).ok_or(SwiftTypeFailure::Unopenable)?;
         if reader.refers_to_self {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         }
-        if let Some(failure) = reader.alias_failure {
+        if let Some(failure) = reader.type_failure {
             return Err(failure);
         }
         if opened.shape().node_count > MAXIMUM_SWIFT_ALIAS_SIZE {
-            return Err(SwiftAliasFailure::ExpansionLimit);
+            return Err(SwiftTypeFailure::ExpansionLimit);
         }
         Ok(SwiftOpenedType {
             value: opened,
@@ -493,77 +505,86 @@ fn is_openable_context(declaration: Node<'_>, source: &str) -> bool {
     true
 }
 
-/// ファイルの直下に置ける型の宣言の字句。**許可リスト** — 一覧に無い宣言（`extension` は
-/// 宣言する名前を持たない）はファイルの直下と言わない（前の区切りを残す偽陰性側）。
-const FILE_LEVEL_DECLARATION_KINDS: [&str; 5] = ["struct", "class", "enum", "actor", "protocol"];
+/// `extension` は型の名前を宣言しないので含めない。
+const TYPE_DECLARATION_KEYWORDS: [&str; 5] = ["struct", "class", "enum", "actor", "protocol"];
 
-/// 型の宣言の種別のうち、名前を `name` に持つもの。`protocol` は別の種別になる。
-const NAMED_TYPE_DECLARATION_KINDS: [&str; 2] = [TYPE_DECLARATION_KIND, "protocol_declaration"];
-
-/// 利用者のソース `source` で、**ファイルの直下**にある型の宣言の名前の位置。
+/// 利用者のソースの型の宣言を名前の位置で引けるようにする。
 ///
-/// 型のメンバーとして解決した名前の宣言は型の本体の中にあるので、ここに入る位置へ辿れた
-/// `M.X` の前の区切りはモジュールに限られる（[`SwiftTypeResolution::Declared`] の `file_level`）。
-///
-/// **木に壊れた場所があれば空。** tree-sitter はエラーから回復するときに入れ子の宣言を
-/// ファイルの直下へ付け直しうるので、直下と言うと別の型の 2 つが重なる（偽陽性）。
-pub(crate) fn file_level_type_positions_of(source: &str) -> HashSet<SourcePosition> {
+/// **壊れた木からは何も確定しない。** エラー回復で入れ子の宣言が直下へ移りうる。
+/// 直下の一覧に無いだけでは入れ子の証拠にもならないので、確認できた両方の位置を持つ。
+pub(crate) fn declaration_scopes_of(
+    source: &str,
+) -> HashMap<SourcePosition, SwiftDeclarationScope> {
     let Ok(tree) = SyntaxTree::from_source(source, Grammar::Swift) else {
-        return HashSet::new();
+        return HashMap::new();
     };
     if tree.has_error() {
-        return HashSet::new();
+        return HashMap::new();
     }
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    let declarations: Vec<Node<'_>> = root.named_children(&mut cursor).collect();
-    declarations
+    tree.named_descendants()
         .into_iter()
-        .filter(|declaration| NAMED_TYPE_DECLARATION_KINDS.contains(&declaration.kind()))
-        .filter(|declaration| {
-            declaration
-                .child_by_field_name(DECLARATION_KIND_FIELD)
-                .and_then(|kind| source.get(kind.byte_range()))
-                .is_some_and(|kind| FILE_LEVEL_DECLARATION_KINDS.contains(&kind))
+        .filter_map(|declaration| {
+            let scope = match declaration.kind() {
+                "associatedtype_declaration" => SwiftDeclarationScope::Nested,
+                TYPE_DECLARATION_KIND | "protocol_declaration" => {
+                    let kind = declaration.child_by_field_name(DECLARATION_KIND_FIELD)?;
+                    if !TYPE_DECLARATION_KEYWORDS.contains(&source.get(kind.byte_range())?) {
+                        return None;
+                    }
+                    match declaration.parent()?.kind() {
+                        "source_file" => SwiftDeclarationScope::FileLevel,
+                        "protocol_body" => SwiftDeclarationScope::Nested,
+                        body if TYPE_BODY_KINDS.contains(&body) => SwiftDeclarationScope::Nested,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            let name = declaration.child_by_field_name("name")?;
+            if name.kind() != TYPE_IDENTIFIER_KIND {
+                return None;
+            }
+            Some((source_position_of(name, source)?, scope))
         })
-        .filter_map(|declaration| declaration.child_by_field_name("name"))
-        .filter(|name| name.kind() == TYPE_IDENTIFIER_KIND)
-        .filter_map(|name| source_position_of(name, source))
         .collect()
 }
 
-/// sourcekit-lsp の生成インタフェースの 1 行 `line` で、名前が UTF-16 の列 `character` から
-/// 始まる宣言が、**ファイルの直下**の型の宣言か。
+/// sourcekit-lsp の生成インタフェースの UTF-16 の列 `character` にある型名の宣言。
 ///
-/// 字下げが無く、名前の直前の語が [`FILE_LEVEL_DECLARATION_KINDS`] の 1 つのときだけ `true`。
-///
-/// **Why**: 生成インタフェースは本体の無い関数を並べ、根が ERROR になるので木で見られない。
-/// メンバーは字下げして書かれる（sourcekit-lsp 6.4.2 で実測。`public struct Date` は字下げなし、
-/// `Date` の中の型は字下げあり）ので、[`SwiftAliasSource::from_generated_interface`] と同じく
-/// 字下げで直下を見分ける。
-pub(crate) fn is_file_level_generated_declaration(line: &str, character: usize) -> bool {
-    if line.starts_with(char::is_whitespace) {
-        return false;
-    }
+/// 本体の無い関数を並べた生成インタフェースは根が ERROR になる。宣言の名前の先頭を
+/// 確認できたときだけ、メンバーに付く字下げ（sourcekit-lsp 6.4.2）で見分ける。
+pub(crate) fn generated_declaration_scope(line: &str, character: usize) -> SwiftDeclarationScope {
+    use SwiftDeclarationScope::{FileLevel, Nested, Unknown};
     let mut column = 0;
-    let mut name_start = None;
     for (offset, letter) in line.char_indices() {
-        if column == character {
-            name_start = Some(offset);
-            break;
+        if column != character {
+            column += letter.len_utf16();
+            continue;
         }
-        column += letter.len_utf16();
+        let preceding = &line[..offset];
+        let starts_identifier = letter.is_ascii_alphabetic()
+            || matches!(letter, '_' | '`')
+            || (!letter.is_ascii() && !letter.is_whitespace());
+        let at_name = preceding.ends_with(char::is_whitespace) && starts_identifier;
+        if !at_name || preceding.contains('{') {
+            return Unknown;
+        }
+        let Some(keyword) = preceding.split_whitespace().next_back() else {
+            return Unknown;
+        };
+        if keyword == "associatedtype" {
+            return Nested;
+        }
+        if !TYPE_DECLARATION_KEYWORDS.contains(&keyword) {
+            return Unknown;
+        }
+        return if line.starts_with(char::is_whitespace) {
+            Nested
+        } else {
+            FileLevel
+        };
     }
-    let Some(preceding) = name_start.and_then(|offset| line.get(..offset)) else {
-        return false;
-    };
-    // 名前の直前は空白で区切った宣言の字句。本体の `{` より後ろは直下の宣言ではない
-    let separated = preceding.ends_with(char::is_whitespace) && !preceding.contains('{');
-    separated
-        && preceding
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|keyword| FILE_LEVEL_DECLARATION_KINDS.contains(&keyword))
+    Unknown
 }
 
 /// Swift の関数・`init`・`deinit` 1 つ分の、単一化の可否を比べられる形。
@@ -615,8 +636,8 @@ pub(crate) struct SwiftCallable {
     type_names: BTreeSet<String>,
     /// `Self` が残るか。囲む型で決まるので、綴りだけで比べない。
     refers_to_self: bool,
-    /// 開いた `typealias` に型引数を当てはめられなかったか、そのわけ。
-    alias_failure: Option<SwiftAliasFailure>,
+    /// 宣言を辿った型名を比較できる形に直せなかったとき、そのわけ。
+    type_failure: Option<SwiftTypeFailure>,
 }
 
 /// **比べるのは形だけ。** 型名の綴り（`type_names`）と、測れない側へ倒すための印は比べない。
@@ -714,7 +735,7 @@ struct EnclosingReceiver {
     constraints: BTreeSet<ReceiverConstraint>,
     type_names: BTreeSet<String>,
     refers_to_self: bool,
-    alias_failure: Option<SwiftAliasFailure>,
+    type_failure: Option<SwiftTypeFailure>,
 }
 
 impl EnclosingReceiver {
@@ -740,7 +761,7 @@ impl EnclosingReceiver {
             constraints,
             type_names: reader.type_names,
             refers_to_self: reader.refers_to_self,
-            alias_failure: reader.alias_failure,
+            type_failure: reader.type_failure,
         })
     }
 }
@@ -1157,11 +1178,11 @@ impl SwiftCallable {
         let mut callable = reader.callable_of(declaration)?;
         let mut type_names = reader.type_names;
         let mut refers_to_self = reader.refers_to_self;
-        let mut alias_failure = reader.alias_failure;
+        let mut type_failure = reader.type_failure;
         let enclosing = enclosing.map(|receiver| {
             type_names.extend(receiver.type_names);
             refers_to_self |= receiver.refers_to_self;
-            alias_failure = alias_failure.or(receiver.alias_failure);
+            type_failure = type_failure.or(receiver.type_failure);
             callable.receiver_constraints = receiver.constraints;
             receiver.value
         });
@@ -1187,7 +1208,7 @@ impl SwiftCallable {
         }
         callable.type_names = type_names;
         callable.refers_to_self = refers_to_self;
-        callable.alias_failure = alias_failure;
+        callable.type_failure = type_failure;
         Some(callable.without_plain_any())
     }
 
@@ -1235,9 +1256,9 @@ impl SwiftCallable {
         self.refers_to_self
     }
 
-    /// 開いた `typealias` に型引数を当てはめられなかったか、そのわけ。
-    pub(crate) fn alias_failure(&self) -> Option<SwiftAliasFailure> {
-        self.alias_failure
+    /// 宣言を辿った型名を比較できる形に直せなかったとき、そのわけ。
+    pub(crate) fn type_failure(&self) -> Option<SwiftTypeFailure> {
+        self.type_failure
     }
 }
 
@@ -1354,7 +1375,7 @@ struct SwiftSpelling<'source> {
     numbered: Vec<String>,
     type_names: BTreeSet<String>,
     refers_to_self: bool,
-    alias_failure: Option<SwiftAliasFailure>,
+    type_failure: Option<SwiftTypeFailure>,
     /// ソースを読むときだけ、型名の位置を残す。
     recording: bool,
     references: Vec<TypeReference>,
@@ -1373,7 +1394,7 @@ impl<'source> SwiftSpelling<'source> {
             numbered: Vec::new(),
             type_names: BTreeSet::new(),
             refers_to_self: false,
-            alias_failure: None,
+            type_failure: None,
             recording: false,
             references: Vec::new(),
             remaining_type_depth: MAXIMUM_SWIFT_TYPE_DEPTH,
@@ -1464,7 +1485,7 @@ impl<'source> SwiftSpelling<'source> {
             constraints,
             type_names: BTreeSet::new(),
             refers_to_self: false,
-            alias_failure: None,
+            type_failure: None,
         })
     }
 
@@ -1878,16 +1899,25 @@ impl<'source> SwiftSpelling<'source> {
             Some(SwiftTypeResolution::Declared {
                 identity,
                 standard,
-                file_level,
-            }) => SwiftType::Named(declared_path_of(
-                identity,
-                without_module_qualifier(path, standard, file_level),
-            )),
+                scope,
+            }) => {
+                let mut path = path;
+                match is_module_qualified(&path, standard, scope) {
+                    Ok(true) => {
+                        path.drain(..path.len() - 1);
+                    }
+                    Ok(false) => {}
+                    Err(failure) => {
+                        self.type_failure.get_or_insert(failure);
+                    }
+                }
+                SwiftType::Named(declared_path_of(identity, path))
+            }
             Some(SwiftTypeResolution::Opened(opened)) => {
                 match self.substituted(&opened, &path, numbered_before) {
                     Ok(applied) => applied,
                     Err(failure) => {
-                        self.alias_failure = self.alias_failure.or(Some(failure));
+                        self.type_failure.get_or_insert(failure);
                         SwiftType::Named(path)
                     }
                 }
@@ -1908,12 +1938,12 @@ impl<'source> SwiftSpelling<'source> {
         opened: &SwiftOpenedType,
         path: &[(String, Vec<SwiftType>)],
         numbered_before: usize,
-    ) -> Result<SwiftType, SwiftAliasFailure> {
+    ) -> Result<SwiftType, SwiftTypeFailure> {
         let Some(((_, arguments), front)) = path.split_last() else {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         };
         if front.iter().any(|(_, arguments)| !arguments.is_empty()) {
-            return Err(SwiftAliasFailure::Unopenable);
+            return Err(SwiftTypeFailure::Unopenable);
         }
         // 予約済みの名前の一層を展開した型へ置き換える。
         let maximum_depth = (self.remaining_type_depth + 1).min(MAXIMUM_SWIFT_TYPE_DEPTH);
@@ -2050,41 +2080,39 @@ impl<'source> SwiftSpelling<'source> {
     }
 }
 
-/// 名前のパスから、モジュールの区切りを落としたパス。モジュールで修飾していなければそのまま。
+/// 末尾より前の区切りがすべてモジュールか。
 ///
-/// **宣言がファイルの直下にあれば、前の区切りをすべて落とす**（`file_level`）。型のメンバーとして
-/// 解決した名前の宣言は型の中にあるので、直下の宣言へ辿れた `M.X` / `M.Sub.X` の前の区切りは
-/// モジュールに限られる。モジュールの名前とは照合しない — `Foundation.Date` の宣言は再輸出元の
-/// `FoundationEssentials` にある（sourcekit-lsp 6.4.2 で実測）。前の区切りに型引数があれば
-/// モジュールではないので残す。
+/// ファイル直下の型に限れば、前の区切りは囲む型ではありえない。モジュール名とは照合しない。
+/// `Foundation.Date` の宣言は再輸出元の `FoundationEssentials` にあるため（sourcekit-lsp 6.4.2）。
+/// 入れ子の修飾を落とすと、同じ `associatedtype` を指す `IntBag.Element` と `StrBag.Element` が重なる。
 ///
-/// **直下かを確かめられなかった形も残す**（壊れた木・読めないファイル・生成インタフェースでない
-/// `.swiftinterface`）。綴りのまま比べるので `NotUnifiable` を返す — 入れ子の型の綴りの違いと
-/// 同じく、確かめていない答えを確かめた形で出す既存の欠陥として残る。
+/// # Errors
 ///
-/// **標準ライブラリへ辿れた `Swift.X` も落とす。** ツールチェーンのインタフェースの宣言は
-/// 直下かを確かめないので、`file_level` とは別に残す。利用者が `Swift` という型を宣言して
-/// その中の型を書いた形は、標準ライブラリを指さないので区切りを残す。
-///
-/// **Why not（いつも前の区切りを落とす）**: 末尾がプロトコルの `associatedtype` を指す
-/// `IntBag.Element` と `StrBag.Element` が同じ宣言の場所になる（偽陽性）。入れ子の型の
-/// `Holder.Inner` と `Inner` が重ならないのは、綴りの違いによる偽陰性として残る。
-fn without_module_qualifier(
-    path: Vec<(String, Vec<SwiftType>)>,
+/// 修飾を落とすかが宣言の位置づけで決まり、その位置づけを確認できなかったとき。
+fn is_module_qualified(
+    path: &[(String, Vec<SwiftType>)],
     standard: bool,
-    file_level: bool,
-) -> Vec<(String, Vec<SwiftType>)> {
+    scope: SwiftDeclarationScope,
+) -> Result<bool, SwiftTypeFailure> {
     let Some((_, front)) = path.split_last() else {
-        return path;
+        return Ok(false);
     };
-    let qualified_by_modules =
+    // 型引数を取る区切りはモジュールではない。
+    let possible_module =
         !front.is_empty() && front.iter().all(|(_, arguments)| arguments.is_empty());
-    let module_qualified =
-        (file_level && qualified_by_modules) || (standard && is_standard_module_qualified(&path));
-    if !module_qualified {
-        return path;
+    if !possible_module {
+        return Ok(false);
     }
-    path.into_iter().next_back().into_iter().collect()
+    // 標準ライブラリへ辿れた Swift.X は、ツールチェーンの宣言を読まずに判断できる。
+    let swift_module = standard && is_standard_module_qualified(path);
+    if swift_module {
+        return Ok(true);
+    }
+    match scope {
+        SwiftDeclarationScope::FileLevel => Ok(true),
+        SwiftDeclarationScope::Nested => Ok(false),
+        SwiftDeclarationScope::Unknown => Err(SwiftTypeFailure::UnknownDeclarationScope),
+    }
 }
 
 /// 名前のパスが `Swift.X` の 2 区切りで、`Swift` に型引数が無いか。
@@ -2098,7 +2126,7 @@ fn is_standard_module_qualified(path: &[(String, Vec<SwiftType>)]) -> bool {
 }
 
 /// 名前のパスの末尾の名前を、宣言の場所の綴りに置き換える。前の区切りは
-/// [`without_module_qualifier`] が落とさなかった分を綴りのまま残す。
+/// [`is_module_qualified`] でモジュールと確認できた分だけがすでに取り除かれている。
 ///
 /// **Why**: 尋ねるのは末尾の名前の位置で、宣言の場所が決まるのは末尾だけ。
 fn declared_path_of(
@@ -2238,7 +2266,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: true,
-            file_level: false,
+            scope: SwiftDeclarationScope::Unknown,
         })
     }
 
@@ -2247,7 +2275,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: false,
-            file_level: false,
+            scope: SwiftDeclarationScope::Nested,
         })
     }
 
@@ -2439,7 +2467,7 @@ mod tests {
 
         let indirect = resolved_callable_of("func f(value: MetatypeOf<any P>)", &table);
 
-        assert_eq!(indirect.alias_failure(), None);
+        assert_eq!(indirect.type_failure(), None);
         assert_eq!(
             indirect,
             resolved_callable_of("func f(value: P.Protocol)", &table)
@@ -3252,7 +3280,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: false,
-            file_level: false,
+            scope: SwiftDeclarationScope::Nested,
         }
     }
 
@@ -3261,7 +3289,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: true,
-            file_level: false,
+            scope: SwiftDeclarationScope::Unknown,
         }
     }
 
@@ -3294,7 +3322,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: false,
-            file_level: true,
+            scope: SwiftDeclarationScope::FileLevel,
         }
     }
 
@@ -3309,10 +3337,9 @@ mod tests {
 
         let plain = resolved_callable_of("func f(x: Date)", &table);
         // 宣言は再輸出元にあり、前の区切りのモジュール名とは一致しなくてよい
-        assert_eq!(
-            resolved_callable_of("func f(x: Foundation.Date)", &table),
-            plain
-        );
+        let qualified = resolved_callable_of("func f(x: Foundation.Date)", &table);
+        assert_eq!(qualified.type_failure(), None);
+        assert_eq!(qualified, plain);
         assert_eq!(
             resolved_callable_of("func f(x: Foundation.Sub.Date)", &table),
             plain
@@ -3326,10 +3353,9 @@ mod tests {
             ("Holder.Inner", declared_at("Inner@user")),
         ];
 
-        assert_ne!(
-            resolved_callable_of("func f(x: Holder.Inner)", &table),
-            resolved_callable_of("func f(x: Inner)", &table)
-        );
+        let qualified = resolved_callable_of("func f(x: Holder.Inner)", &table);
+        assert_eq!(qualified.type_failure(), None);
+        assert_ne!(qualified, resolved_callable_of("func f(x: Inner)", &table));
     }
 
     #[test]
@@ -3342,17 +3368,15 @@ mod tests {
             ("Outer.Date", date),
         ];
 
-        assert_ne!(
-            resolved_callable_of("func f(x: Outer<Int>.Date)", &table),
-            resolved_callable_of("func f(x: Date)", &table)
-        );
+        let qualified = resolved_callable_of("func f(x: Outer<Int>.Date)", &table);
+        assert_eq!(qualified.type_failure(), None);
+        assert_ne!(qualified, resolved_callable_of("func f(x: Date)", &table));
     }
 
     #[test]
-    fn test_file_level_type_positions_are_the_names_directly_under_the_file() {
-        let source =
-            "struct Ledger {\n    struct Entry {}\n}\nprotocol Bag {}\nextension Ledger {}\n";
-        let positions = file_level_type_positions_of(source);
+    fn test_declaration_scopes_distinguish_nested_names_from_file_level_names() {
+        let source = "struct Ledger {\n    struct Entry {}\n}\nprotocol Bag {\n    associatedtype Element\n}\nextension Ledger {}\n";
+        let positions = declaration_scopes_of(source);
         let at = |row: usize, preceding: &str| {
             SourcePosition::from_preceding_text(
                 crate::line_number::LineNumber::new(row).expect("正の行番号"),
@@ -3362,60 +3386,65 @@ mod tests {
 
         assert_eq!(
             positions,
-            HashSet::from([at(1, "struct "), at(4, "protocol ")])
+            HashMap::from([
+                (at(1, "struct "), SwiftDeclarationScope::FileLevel),
+                (at(2, "    struct "), SwiftDeclarationScope::Nested),
+                (at(4, "protocol "), SwiftDeclarationScope::FileLevel),
+                (at(5, "    associatedtype "), SwiftDeclarationScope::Nested),
+            ])
         );
     }
 
     #[test]
-    fn test_file_level_type_positions_are_empty_for_a_broken_tree() {
+    fn test_declaration_scopes_are_empty_for_a_broken_tree() {
         // `{` の欠けた `Ledger` から回復すると、入れ子の `Entry` がファイルの直下に付け直される
-        assert!(
-            file_level_type_positions_of("struct Ledger \n    struct Entry {}\n}\n").is_empty()
-        );
+        assert!(declaration_scopes_of("struct Ledger \n    struct Entry {}\n}\n").is_empty());
         // 対照: 閉じれば直下の宣言が返る
-        assert!(
-            !file_level_type_positions_of("struct Ledger {\n    struct Entry {}\n}\n").is_empty()
-        );
+        assert!(!declaration_scopes_of("struct Ledger {\n    struct Entry {}\n}\n").is_empty());
     }
 
     #[test]
-    fn test_generated_declaration_is_file_level_only_unindented_after_a_type_keyword() {
+    fn test_generated_declaration_scope_checks_the_name_before_indentation() {
+        use SwiftDeclarationScope::{FileLevel, Nested, Unknown};
         let line = "public struct Date : Comparable, Hashable, Equatable, Sendable {";
-        assert!(is_file_level_generated_declaration(line, 14));
-        // 名前の途中・字下げした行・型の宣言でない行は直下と言わない
-        assert!(!is_file_level_generated_declaration(line, 15));
-        assert!(!is_file_level_generated_declaration(
-            "  public struct Date {",
-            16
-        ));
-        assert!(!is_file_level_generated_declaration("extension Date {", 10));
-        assert!(!is_file_level_generated_declaration(
-            "public func Date() {",
-            12
-        ));
+        for (text, column, expected) in [
+            (line, 14, FileLevel),
+            (
+                "open class Process : NSObject, @unchecked Sendable {",
+                11,
+                FileLevel,
+            ),
+            ("  public struct Date {", 16, Nested),
+            ("  associatedtype Element", 17, Nested),
+            ("public struct {", 14, Unknown),
+            ("public struct  Name", 14, Unknown),
+            (line, 13, Unknown),
+            (line, 15, Unknown),
+            ("  public struct Date {", 17, Unknown),
+            ("extension Date {", 10, Unknown),
+            ("public func Date() {", 12, Unknown),
+            ("public struct A { public struct B {}", 32, Unknown),
+        ] {
+            assert_eq!(
+                generated_declaration_scope(text, column),
+                expected,
+                "{text} at {column}"
+            );
+        }
     }
 
     #[test]
-    fn test_generated_declaration_is_file_level_for_a_class_with_an_open_modifier() {
-        // `Foundation.swiftinterface` の `Process`（sourcekit-lsp 6.4.2）
-        assert!(is_file_level_generated_declaration(
-            "open class Process : NSObject, @unchecked Sendable {",
-            11
-        ));
-    }
-
-    #[test]
-    fn test_generated_declaration_is_not_file_level_before_the_name_or_inside_a_body() {
-        // 名前の直前の空白は名前の位置ではない
-        assert!(!is_file_level_generated_declaration(
-            "public struct Date {",
-            13
-        ));
-        // 本体の `{` より後ろの宣言は、同じ行でも型の中
-        assert!(!is_file_level_generated_declaration(
-            "public struct A { public struct B {}",
-            32
-        ));
+    fn test_unknown_declaration_scope_is_propagated_from_an_alias_right_side() {
+        let alias = alias_at("typealias Book = Shop.Ledger", 1, "typealias ").expect("読める宣言");
+        let ledger = SwiftTypeResolution::Declared {
+            identity: "Ledger@shop".to_owned(),
+            standard: false,
+            scope: SwiftDeclarationScope::Unknown,
+        };
+        assert_eq!(
+            alias.opened_with(&resolving(&[("Shop.Ledger", ledger)])),
+            Err(SwiftTypeFailure::UnknownDeclarationScope)
+        );
     }
 
     #[test]
@@ -3429,8 +3458,12 @@ mod tests {
         };
 
         assert_eq!(
-            file_level_type_positions_of(source),
-            HashSet::from([at(1, "class "), at(2, "enum "), at(3, "actor ")])
+            declaration_scopes_of(source),
+            HashMap::from([
+                (at(1, "class "), SwiftDeclarationScope::FileLevel),
+                (at(2, "enum "), SwiftDeclarationScope::FileLevel),
+                (at(3, "actor "), SwiftDeclarationScope::FileLevel),
+            ])
         );
     }
 
@@ -3457,10 +3490,9 @@ mod tests {
             ("Swift.Box", declared_at("Box@user")),
         ];
 
-        assert_eq!(
-            resolved_callable_of("func f(x: Swift.Int)", &table),
-            resolved_callable_of("func f(x: Int)", &table)
-        );
+        let qualified = resolved_callable_of("func f(x: Swift.Int)", &table);
+        assert_eq!(qualified.type_failure(), None);
+        assert_eq!(qualified, resolved_callable_of("func f(x: Int)", &table));
         // 利用者が宣言した `Swift` という型の中の型は、標準ライブラリを指さないので区切りを残す
         assert_ne!(
             resolved_callable_of("func f(x: Swift.Box)", &table),
@@ -3494,14 +3526,14 @@ mod tests {
         for base in ["P", "any P.Type", "(P & Q)"] {
             let indirect = resolved_callable_of(&format!("func f(x: MetatypeOf<{base}>)"), &table);
             assert_eq!(
-                indirect.alias_failure(),
-                Some(SwiftAliasFailure::Unopenable),
+                indirect.type_failure(),
+                Some(SwiftTypeFailure::Unopenable),
                 "{base}"
             );
         }
 
         let concrete = resolved_callable_of("func f(x: Twice<[Int]>)", &table);
-        assert_eq!(concrete.alias_failure(), None);
+        assert_eq!(concrete.type_failure(), None);
         assert_eq!(
             concrete,
             resolved_callable_of("func f(x: [Int].Type.Type)", &table)
@@ -3537,11 +3569,11 @@ mod tests {
             ),
         ] {
             let expanded = resolved_callable_of(&allowed, &table);
-            assert_eq!(expanded.alias_failure(), None);
+            assert_eq!(expanded.type_failure(), None);
             assert_eq!(expanded, resolved_callable_of(&direct, &table));
             assert_eq!(
-                resolved_callable_of(&too_deep, &table).alias_failure(),
-                Some(SwiftAliasFailure::ExpansionLimit)
+                resolved_callable_of(&too_deep, &table).type_failure(),
+                Some(SwiftTypeFailure::ExpansionLimit)
             );
         }
     }
@@ -3855,10 +3887,10 @@ mod tests {
         let without = resolved_callable_of("func f(x: Money)", &[("Money", money)]);
 
         assert_eq!(
-            with_arguments.alias_failure(),
-            Some(SwiftAliasFailure::Unopenable)
+            with_arguments.type_failure(),
+            Some(SwiftTypeFailure::Unopenable)
         );
-        assert_eq!(without.alias_failure(), None);
+        assert_eq!(without.type_failure(), None);
     }
 
     #[test]
@@ -3942,14 +3974,14 @@ mod tests {
             "func f(x: Outer<Int>.Couple<Int>)",
         ] {
             assert_eq!(
-                resolved_callable_of(spelling, &table).alias_failure(),
-                Some(SwiftAliasFailure::Unopenable),
+                resolved_callable_of(spelling, &table).type_failure(),
+                Some(SwiftTypeFailure::Unopenable),
                 "{spelling}"
             );
         }
         // 対照: 数が揃えば開く
         assert_eq!(
-            resolved_callable_of("func f(x: Couple<Int>)", &table).alias_failure(),
+            resolved_callable_of("func f(x: Couple<Int>)", &table).type_failure(),
             None
         );
     }
@@ -3996,8 +4028,8 @@ mod tests {
         );
         // 具体的な型の関連型は、関連型を選ばないと言えない
         assert_eq!(
-            resolved_callable_of("func f(x: Elem<[Int]>)", &table).alias_failure(),
-            Some(SwiftAliasFailure::Unopenable)
+            resolved_callable_of("func f(x: Elem<[Int]>)", &table).type_failure(),
+            Some(SwiftTypeFailure::Unopenable)
         );
     }
 
@@ -4009,8 +4041,8 @@ mod tests {
 
         // 境界は使用側の要求として推論される。hover の綴りに出なければ、開くと `[T]` と重なる
         assert_eq!(
-            resolved_callable_of("func f<T>(x: Hashed<T>)", &table).alias_failure(),
-            Some(SwiftAliasFailure::Unopenable)
+            resolved_callable_of("func f<T>(x: Hashed<T>)", &table).type_failure(),
+            Some(SwiftTypeFailure::Unopenable)
         );
         // 対照: 具体的な型を当てるなら要求は足されない
         assert_eq!(
@@ -4048,11 +4080,11 @@ mod tests {
 
         // 入れ子 1 段ごとに倍になる: 11 段で 4095 ノード、12 段で 8191 ノード
         assert_eq!(
-            resolved_callable_of(&nested(12), &table).alias_failure(),
-            Some(SwiftAliasFailure::ExpansionLimit)
+            resolved_callable_of(&nested(12), &table).type_failure(),
+            Some(SwiftTypeFailure::ExpansionLimit)
         );
         assert_eq!(
-            resolved_callable_of(&nested(11), &table).alias_failure(),
+            resolved_callable_of(&nested(11), &table).type_failure(),
             None
         );
     }

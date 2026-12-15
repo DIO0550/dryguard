@@ -781,6 +781,7 @@ fn unopened_name_of(reason: UnopenedReason) -> &'static str {
         UnopenedReason::NoDefinitionSite | UnopenedReason::NoSwiftDefinitionSite => {
             "no-definition-site"
         }
+        UnopenedReason::UnknownSwiftDeclarationScope => "unknown-swift-declaration-scope",
         UnopenedReason::NoJavaDefinitionSite => "no-java-definition-site",
         UnopenedReason::UnreadableTypeDefinition => "unreadable-type-definition",
         UnopenedReason::UnreadableDefinition => "unreadable-definition",
@@ -1272,6 +1273,10 @@ mod tests {
         assert_eq!(
             json_for(UnopenedReason::NoSwiftDefinitionSite),
             "no-definition-site"
+        );
+        assert_eq!(
+            json_for(UnopenedReason::UnknownSwiftDeclarationScope),
+            "unknown-swift-declaration-scope"
         );
         assert_eq!(
             json_for(UnopenedReason::NoJavaDefinitionSite),
