@@ -337,7 +337,16 @@ fn overload_set_outcome_of(
             TypeSignatureOutcome::Normalized(normalized) => {
                 signatures.extend(normalized.into_signatures());
             }
-            unavailable => return Ok(unavailable),
+            unavailable @ (TypeSignatureOutcome::OverloadSetMiscounted { .. }
+            | TypeSignatureOutcome::NoTypeThere
+            | TypeSignatureOutcome::UnreadableHover
+            | TypeSignatureOutcome::ServerStillWorking
+            | TypeSignatureOutcome::UnreadableSignature
+            | TypeSignatureOutcome::HoverNotProvided
+            | TypeSignatureOutcome::NoSignatureReader
+            | TypeSignatureOutcome::UnopenedTypeName { .. }
+            | TypeSignatureOutcome::UntracedTypeName { .. }
+            | TypeSignatureOutcome::SiteDependentSpelling) => return Ok(unavailable),
         }
     }
 

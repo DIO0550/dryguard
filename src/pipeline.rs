@@ -3954,7 +3954,12 @@ mod tests {
                 .iter()
                 .find_map(|reason| match reason {
                     Reason::ModuleDistance { signal, .. } => Some(signal.clone()),
-                    _ => None,
+                    Reason::StructuralSimilarity { .. }
+                    | Reason::LeafDivergence { .. }
+                    | Reason::ImportOverlap { .. }
+                    | Reason::TypeSignatureMatch { .. }
+                    | Reason::CallerDomainOverlap { .. }
+                    | Reason::CalleeDomainOverlap { .. } => None,
                 });
         assert!(
             matches!(module_distance, Some(ModuleSeparation::Declared(ref declared)) if declared.is_same_domain()),

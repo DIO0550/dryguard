@@ -637,7 +637,7 @@ impl BindingWalk<'_> {
                 .iter()
                 .any(|parameter| parameter == name.name())
                 .then(|| name.name().to_owned()),
-            _ => None,
+            TypeShape::Lifetime { .. } | TypeShape::Token { .. } | TypeShape::Node { .. } => None,
         };
         if let TypeShape::Name(name) = candidate {
             if let Some(index) = self

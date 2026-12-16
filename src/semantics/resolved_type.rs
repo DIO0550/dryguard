@@ -1191,7 +1191,32 @@ fn java_qualified_name_of(
 fn java_reason_of(reason: UnopenedReason) -> UnopenedReason {
     match reason {
         UnopenedReason::NoDefinitionSite => UnopenedReason::NoJavaDefinitionSite,
-        other => other,
+        UnopenedReason::TypeDefinitionNotProvided
+        | UnopenedReason::DefinitionNotProvided
+        | UnopenedReason::NoDeclarationSite
+        | UnopenedReason::NoSwiftDefinitionSite
+        | UnopenedReason::UnknownSwiftDeclarationScope
+        | UnopenedReason::NoJavaDefinitionSite
+        | UnopenedReason::UnreadableTypeDefinition
+        | UnopenedReason::UnreadableDefinition
+        | UnopenedReason::UnreadableDeclaringDocument
+        | UnopenedReason::NoSpellingAtDeclaration
+        | UnopenedReason::UnreadableDeclarationHover
+        | UnopenedReason::UnreadableTypeNameHover
+        | UnopenedReason::ServerStillWorking
+        | UnopenedReason::HoverNotProvided
+        | UnopenedReason::UnopenableAlias
+        | UnopenedReason::CyclicAlias
+        | UnopenedReason::AliasExpansionLimit
+        | UnopenedReason::UnresolvedAssociatedType
+        | UnopenedReason::ImplementationNotProvided
+        | UnopenedReason::NoImplementationSite
+        | UnopenedReason::UnreadableImplementation
+        | UnopenedReason::UnopenableAssociatedType
+        | UnopenedReason::UnevaluableArrayLength
+        | UnopenedReason::CyclicArrayLength
+        | UnopenedReason::ArrayLengthEvaluationLimit
+        | UnopenedReason::UnmatchedArrayLength => reason,
     }
 }
 

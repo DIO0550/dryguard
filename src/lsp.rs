@@ -1215,7 +1215,17 @@ impl Abandonment {
                 awaited: awaited.clone(),
                 streamed: *streamed,
             }),
-            _ => None,
+            ConnectionError::Framing(_)
+            | ConnectionError::Message(_)
+            | ConnectionError::Send(_)
+            | ConnectionError::UnexpectedResponse { .. }
+            | ConnectionError::ServerFailure { .. }
+            | ConnectionError::UnrequestedResponse { .. }
+            | ConnectionError::MalformedParams { .. }
+            | ConnectionError::MalformedResult { .. }
+            | ConnectionError::ParamsNotSerializable { .. }
+            | ConnectionError::DocumentNotOpen { .. }
+            | ConnectionError::UnreadableProject { .. } => None,
         }
     }
 }

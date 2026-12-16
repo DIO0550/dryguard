@@ -189,9 +189,11 @@ fn test_rust_analyzer_signatures_compare_through_where_clauses_and_lifetimes() {
         .expect("hover を尋ねられる")
     };
 
-    let normalized = |outcome: TypeSignatureOutcome| match outcome {
-        TypeSignatureOutcome::Normalized(signature) => signature,
-        other => panic!("読み解けて比べられる: {other:?}"),
+    let normalized = |outcome: TypeSignatureOutcome| {
+        let TypeSignatureOutcome::Normalized(signature) = outcome else {
+            panic!("読み解けて比べられる: {outcome:?}");
+        };
+        signature
     };
     let first = normalized(outcome_of("first_len"));
     let second = normalized(outcome_of("second_len"));

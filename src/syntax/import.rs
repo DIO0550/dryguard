@@ -1534,7 +1534,9 @@ fn specifier_of<'source>(tree: &SyntaxTree<'source>, node: Node<'_>) -> Specifie
     if calls_require(tree, node) {
         return match reading_of_argument(tree, node) {
             SpecifierReading::Unreadable => SpecifierReading::UnreadableRequireCall,
-            reading => reading,
+            reading @ (SpecifierReading::NotADeclaration
+            | SpecifierReading::Specifier(_)
+            | SpecifierReading::UnreadableRequireCall) => reading,
         };
     }
     SpecifierReading::NotADeclaration
@@ -1670,7 +1672,10 @@ fn folded_path(directory: &Path, specifier: &str) -> String {
         .components()
         .filter_map(|component| match component {
             Component::Normal(name) => name.to_str().map(str::to_string),
-            _ => None,
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => None,
         })
         .collect();
 
