@@ -198,6 +198,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
+      - name: 記録 PR の自動マージ条件
+        run: python3 -B -m unittest discover -s harness/records-auto-merge
+
       - name: pre-push-check
         run: bash .claude/hooks/pre-push-check-test.sh
 
