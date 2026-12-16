@@ -1,0 +1,39 @@
+name: Merge a retrospective
+
+on:
+  workflow_run:
+    workflows: [Rust, PR body]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: records-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  merge:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: read
+      checks: read
+      statuses: read
+    steps:
+      # 書き込み権限を持つため、既定ブランチのスクリプトだけを使う。
+      # PR のコード、成果物、キャッシュは読み込まない。
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: harness/records-auto-merge
+          sparse-checkout-cone-mode: false
+      - name: Check the current PR and merge its verified head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I harness/records-auto-merge/merge.py

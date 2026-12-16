@@ -126,3 +126,6 @@ bash harness/ci/pr-body-diff.sh <本文のファイル> origin/main HEAD
 ```
 
 - 本文を書き直したら、同じコマンドを走らせ直す（`AGENTS.md`「出し直す時点を『push の後』に置かない」）
+
+記録だけを追加したら [自動マージの条件](../../../harness/records/README.md#振り返り-pr-の自動マージ)
+を確認する。対象なら CI とマージの結果を確認し、失敗や未解決の指摘があればその内容を報告する。
