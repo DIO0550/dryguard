@@ -1474,7 +1474,13 @@ fn flattened_union(members: Vec<TypeStructure>) -> Vec<TypeStructure> {
         .into_iter()
         .flat_map(|member| match member {
             TypeStructure::Union(nested) => nested,
-            member => vec![member],
+            TypeStructure::Callable(_)
+            | TypeStructure::Intersection(_)
+            | TypeStructure::Tuple(_)
+            | TypeStructure::Array(_)
+            | TypeStructure::Named { .. }
+            | TypeStructure::Predicate { .. }
+            | TypeStructure::Spelled(_) => vec![member],
         })
         .collect()
 }
@@ -1488,7 +1494,13 @@ fn flattened_intersection(members: Vec<TypeStructure>) -> Vec<TypeStructure> {
         .into_iter()
         .flat_map(|member| match member {
             TypeStructure::Intersection(nested) => nested,
-            member => vec![member],
+            TypeStructure::Callable(_)
+            | TypeStructure::Union(_)
+            | TypeStructure::Tuple(_)
+            | TypeStructure::Array(_)
+            | TypeStructure::Named { .. }
+            | TypeStructure::Predicate { .. }
+            | TypeStructure::Spelled(_) => vec![member],
         })
         .collect()
 }

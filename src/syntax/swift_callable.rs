@@ -882,7 +882,18 @@ impl SwiftType {
     fn into_existential(self) -> Self {
         match self {
             Self::Existential(_) => self,
-            _ => Self::Existential(Box::new(self)),
+            Self::Named { .. }
+            | Self::Parameter(_)
+            | Self::Member(..)
+            | Self::Metatype(_)
+            | Self::Optional(_)
+            | Self::ImplicitlyUnwrapped(_)
+            | Self::Array(_)
+            | Self::Dictionary(..)
+            | Self::Tuple(_)
+            | Self::Function { .. }
+            | Self::Opaque(_)
+            | Self::Composition(_) => Self::Existential(Box::new(self)),
         }
     }
 
@@ -977,7 +988,17 @@ impl SwiftType {
                 Self::Member(bound, outer) => {
                     Self::Member(*bound, outer.iter().chain(members).cloned().collect())
                 }
-                _ => return None,
+                Self::Named { .. }
+                | Self::Metatype(_)
+                | Self::Optional(_)
+                | Self::ImplicitlyUnwrapped(_)
+                | Self::Array(_)
+                | Self::Dictionary(..)
+                | Self::Tuple(_)
+                | Self::Function { .. }
+                | Self::Opaque(_)
+                | Self::Existential(_)
+                | Self::Composition(_) => return None,
             },
             Self::Named {
                 path,
@@ -1075,7 +1096,18 @@ impl SwiftType {
             },
             Self::Metatype(base) => Self::Metatype(Box::new(match *base {
                 Self::Existential(wrapped) => Self::Existential(each(wrapped)),
-                base => base.without_plain_any(),
+                Self::Named { .. }
+                | Self::Parameter(_)
+                | Self::Member(..)
+                | Self::Metatype(_)
+                | Self::Optional(_)
+                | Self::ImplicitlyUnwrapped(_)
+                | Self::Array(_)
+                | Self::Dictionary(..)
+                | Self::Tuple(_)
+                | Self::Function { .. }
+                | Self::Opaque(_)
+                | Self::Composition(_) => base.without_plain_any(),
             })),
             Self::Existential(wrapped) => wrapped.without_plain_any(),
             Self::Optional(wrapped) => Self::Optional(each(wrapped)),

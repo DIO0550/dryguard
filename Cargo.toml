@@ -33,6 +33,8 @@ tree-sitter-swift = "0.7"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+# enum にバリアントを足したとき、既存の枝で黙って受けない（rules/coding.md）。
+wildcard_enum_match_arm = "deny"
 
 # 公開 API の広げすぎ（外から届かない `pub`）と狭めすぎ（外から届くのに名前で呼べない型）を
 # ツールで落とす（rules/architecture.md「モジュールの公開 API」）。

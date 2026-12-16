@@ -130,13 +130,14 @@ mod tests {
 
     /// 読み取れた参照元のパス。読み取れていなければテストを落とす。
     fn paths_of(locations: &[Location]) -> Vec<PathBuf> {
-        match outcome_of(locations) {
-            ReferencesOutcome::Answered(paths) => paths
-                .iter()
-                .map(|reference| reference.path().to_path_buf())
-                .collect(),
-            other => panic!("参照元を読み取れる: {other:?}"),
-        }
+        let outcome = outcome_of(locations);
+        let ReferencesOutcome::Answered(paths) = outcome else {
+            panic!("参照元を読み取れる: {outcome:?}");
+        };
+        paths
+            .iter()
+            .map(|reference| reference.path().to_path_buf())
+            .collect()
     }
 
     #[test]

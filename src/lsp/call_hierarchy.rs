@@ -169,10 +169,11 @@ mod tests {
 
     /// 読み取れた呼び出し先のパス。読み取れていなければテストを落とす。
     fn paths_of(calls: &[CallHierarchyOutgoingCall]) -> Vec<PathBuf> {
-        match outcome_of(calls) {
-            CalleesOutcome::Answered(paths) => paths,
-            other => panic!("呼び出し先を読み取れる: {other:?}"),
-        }
+        let outcome = outcome_of(calls);
+        let CalleesOutcome::Answered(paths) = outcome else {
+            panic!("呼び出し先を読み取れる: {outcome:?}");
+        };
+        paths
     }
 
     #[test]

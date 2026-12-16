@@ -238,10 +238,11 @@ mod tests {
 
     /// 読み取れた宣言の場所。読み取れていなければテストを落とす。
     fn site_of_response(answered: &GotoDefinitionResponse) -> DeclarationSite {
-        match outcome_of(answered) {
-            DeclarationSiteOutcome::Answered(site) => site,
-            other => panic!("宣言の場所を読み取れる: {other:?}"),
-        }
+        let outcome = outcome_of(answered);
+        let DeclarationSiteOutcome::Answered(site) = outcome else {
+            panic!("宣言の場所を読み取れる: {outcome:?}");
+        };
+        site
     }
 
     #[test]
