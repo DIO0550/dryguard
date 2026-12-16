@@ -4,7 +4,23 @@ set -uo pipefail
 
 check_edit() {
   local payload file root
-  payload="$(cat)" || return 1
+  IFS= read -r -d '' payload || true
+  if ! command -v jq >/dev/null 2>&1; then
+    # jq が無いときも、検査対象外の編集は止めない。
+    if ! command -v python3 >/dev/null 2>&1; then
+      echo "pre-edit-dependencies: jq と python3 が無く対象を特定できません。jq を導入してください" >&2
+      return 0
+    fi
+    file="$(python3 -I -c '
+import json, os, sys
+root = os.path.abspath(os.environ.get("CLAUDE_PROJECT_DIR") or ".")
+path = json.load(sys.stdin)["tool_input"].get("file_path") or ""
+print(os.path.relpath(os.path.join(root, path), root))
+' <<<"$payload")" || return 1
+    [[ "$file" == src/*.rs ]] || return 0
+    echo "pre-edit-dependencies: $file の検査には jq が必要です" >&2
+    return 1
+  fi
   file="$(jq -r '.tool_input.file_path // empty' <<<"$payload")" || return 1
   [[ "$file" == *.rs ]] || return 0
   root="$(cd "${CLAUDE_PROJECT_DIR:-.}" && pwd -P)" || return 1

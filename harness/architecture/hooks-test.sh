@@ -15,6 +15,18 @@ export CLAUDE_PROJECT_DIR="$PWD"
 hook="$root/.claude/hooks/pre-edit-dependencies.sh"
 staged="$root/harness/githooks/check-dependencies"
 
+mkdir no-jq
+ln -s "$(command -v python3)" no-jq/python3
+PATH="$PWD/no-jq" "$BASH" "$hook" <<'JSON'
+{"tool_name":"Write","tool_input":{"file_path":"README.md","content":"src/syntax.rs"}}
+JSON
+status=0
+PATH="$PWD/no-jq" "$BASH" "$hook" 2>output <<'JSON' || status=$?
+{"tool_name":"Write","tool_input":{"file_path":"./src/syntax.rs","content":""}}
+JSON
+test "$status" = 2
+grep -q 'jq が必要' output
+
 # 逆依存を消すとビルド可能。逆依存も Rust の型としては正しいので、判定理由を確かめる。
 printf 'pub mod syntax;\npub mod semantics;\n' > src/lib.rs
 echo 'pub struct Item;' > src/semantics.rs

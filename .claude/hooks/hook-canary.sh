@@ -30,8 +30,8 @@ fi
 # 一覧は他のフックが実際に呼ぶもの（jq: pre-push-check.sh / post-edit-rust.sh、
 # cargo: post-edit-rust.sh と、pre-push-check.sh が呼ぶ harness/githooks/pre-push）。
 #
-# Why not（design-composer と同じく python3 を見る）: このリポジトリのフックは python3 を
-# 呼ばない。欠けていても素通りするフックが無いのに名前を出すと、直す必要の無いものを直させる。
+# python3 は pre-edit-dependencies が jq の欠落時に対象を絞るためだけに使う。
+# jq があれば不要なので、ここでは jq の欠落だけを知らせる。
 missing=''
 for tool in jq cargo; do
   if ! command -v "$tool" >/dev/null 2>&1; then

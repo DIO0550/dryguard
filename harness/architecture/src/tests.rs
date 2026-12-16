@@ -63,6 +63,16 @@ fn forbidden_dependencies_report_both_layers_and_location() {
 }
 
 #[test]
+fn macro_import_groups_check_each_branch_from_the_same_root() {
+    let path = Path::new("syntax.rs");
+    let source = "macro_rules! imports { () => { pub use crate::{location::Item, syntax::T}; } }";
+    check_source(path, source).unwrap();
+    let mixed = source.replace("syntax::T", "semantics::T");
+    let error = check_source(path, &mixed).unwrap_err().to_string();
+    assert!(error.contains("syntax -> semantics"), "{error}");
+}
+
+#[test]
 fn root_aliases_and_globs_cannot_hide_the_target() {
     for source in [
         "use crate as root;",

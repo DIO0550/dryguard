@@ -265,6 +265,17 @@ impl<'a> Context<'a> {
                 "crate" | "$crate" => pos = Some(0),
                 "super" => pos = Some(pos.unwrap_or(depth).saturating_sub(1)),
                 "self" => pos = Some(pos.unwrap_or(depth)),
+                _ if segment.kind() == "token_tree" && word.starts_with('{') => {
+                    // マクロ内の use crate::{a::X, b::Y} は枝ごとに同じ位置から辿る。
+                    let parts: Vec<_> = segment
+                        .children(&mut segment.walk())
+                        .filter(|n| !n.is_extra() && !matches!(n.kind(), "{" | "}"))
+                        .collect();
+                    for branch in parts.split(|n| n.kind() == ",") {
+                        self.target(branch.iter().step_by(2).copied(), depth, pos)?;
+                    }
+                    return Ok(None);
+                }
                 _ if pos == Some(0) => {
                     if word != self.layer
                         && word != "test_support"
