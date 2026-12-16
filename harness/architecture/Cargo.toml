@@ -1,0 +1,10 @@
+[package]
+name = "dryguard-architecture"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[dependencies]
+tree-sitter = "0.26"
+tree-sitter-rust = "0.24"

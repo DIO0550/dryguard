@@ -70,6 +70,20 @@ cli → pipeline → classification(分類) → semantics(意味情報収集) �
   置き換えない
 - 循環依存は全面禁止
 
+### 依存方向を検査するタイミング
+
+[`harness/architecture`](../harness/architecture/src/lib.rs) の `LAYERS` は、`src/` 直下のモジュールごとに直接参照してよい相手を列挙する。
+参照先を先に定義し、順序に反する辺がないことをテストする。新しい層を足すときも依存先をここに書く。
+同じ層の内部と `#[cfg(test)]` 専用の `test_support` は対象外。CLI の入口 `main.rs` は別クレートとして扱う。
+
+- `cargo clippy`、`cargo check`、ビルド時に [build.rs](../build.rs) が `src/` 全体を検査する。
+  参照元によって禁止する相手が違うため、同じ検査をフックからも呼べる形にした。
+- Claude Code は Edit / Write / MultiEdit の前に候補を、Git の pre-commit はステージされた Rust ファイルを検査する。
+  `cargo run --locked -p dryguard-architecture --example check -- src/syntax.rs < src/syntax.rs` でも単独で確かめられる。
+- Rust の構文木で `crate::`、根まで戻る `super::`、グループ化した import や別名を調べる。
+  文字列やコメントは対象外。マクロ展開後の参照、別のモジュールによる再公開の先、ファイル配置と異なる
+  `#[path]` の解決までは追わない。これらの変更ではレビューでも依存先を確認する。
+
 ## 判定は 1 箇所にだけ置く
 
 **シグナル → ラベルの決定木は 1 箇所にだけ書く。** `syntax` や出力側に判定が漏れると、

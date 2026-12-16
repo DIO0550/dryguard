@@ -21,10 +21,10 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "pre-push: fmt"
-cargo fmt --check
+cargo fmt --all --check
 
 echo "pre-push: clippy"
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 
 echo "pre-push: stale-doc"
 bash harness/githooks/stale-doc-check || true
@@ -33,4 +33,4 @@ echo "pre-push: doc"
 RUSTDOCFLAGS="-D rustdoc::private_intra_doc_links" cargo doc --no-deps
 
 echo "pre-push: test"
-cargo test
+cargo test --workspace

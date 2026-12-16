@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# 部分ステージでも commit に入る内容を読む。作業ツリーの未ステージの修正で隠さない。
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+paths="$(mktemp)"
+trap 'rm -f "$paths"' EXIT
+git diff --cached --name-only --diff-filter=ACMRT -z -- 'src/*.rs' > "$paths"
+while IFS= read -r -d '' file; do
+  git show ":$file" | cargo run --locked --quiet -p dryguard-architecture --example check -- "$file"
+done < "$paths"

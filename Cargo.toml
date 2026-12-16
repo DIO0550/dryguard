@@ -41,3 +41,10 @@ wildcard_enum_match_arm = "deny"
 [lints.rust]
 unreachable_pub = "deny"
 unnameable_types = "deny"
+
+[workspace]
+members = ["harness/architecture"]
+exclude = ["harness/phase0/chunk-unit-probe"]
+
+[build-dependencies]
+dryguard-architecture = { path = "harness/architecture" }
