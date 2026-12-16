@@ -153,6 +153,7 @@ name = "dryguard"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dryguard-architecture",
  "lsp-types",
  "rayon",
  "serde_json",
@@ -161,6 +162,14 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-swift",
  "tree-sitter-typescript",
+]
+
+[[package]]
+name = "dryguard-architecture"
+version = "0.1.0"
+dependencies = [
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]

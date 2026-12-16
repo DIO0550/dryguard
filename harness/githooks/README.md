@@ -7,10 +7,11 @@ git ネイティブのフック置き場。`core.hooksPath` をここへ向け�
 
 | フック | 検査 |
 | --- | --- |
-| `pre-commit` | `cargo fmt --check`（整形だけのコミットを積まないため。`fmt-failure` が 17 件再発した介入） |
+| `pre-commit`（`check-dependencies`） | `src/` の変更を index から読み、[許可されていない依存](../../rules/architecture.md#依存方向のルール必須要件)を拒否する |
+| `pre-commit` | `cargo fmt --all --check`（整形だけのコミットを積まないため。`fmt-failure` が 17 件再発した介入） |
 | `commit-msg` | コミットメッセージにコメントへの URL（`#discussion_r` / `#issuecomment-` / `#pullrequestreview-`）を書かせない（`unverified-claim` のうち、確かめていない URL を書いた形への介入） |
 | `pre-commit`（`probe-check`） | 調べるために足した一時モジュール（`mod probe` / `scratch*` / `zz_*`）と、テストが生成した `tests/fixtures/**/Cargo.lock` を commit に混ぜない（`probe-leftover` への介入） |
-| `pre-push` | `cargo fmt --check` / `cargo clippy --all-targets -- -D warnings` / `cargo doc --no-deps`（`rustdoc::private_intra_doc_links` を deny） / `cargo test` |
+| `pre-push` | `cargo fmt --all --check` / `cargo clippy --workspace --all-targets -- -D warnings` / `cargo doc --no-deps`（`rustdoc::private_intra_doc_links` を deny） / `cargo test --workspace` |
 
 `cargo` が無い環境では、何も検査せずに通す。検査できないことを理由に push を止めても
 検査の質は上がらないため。無条件のゲートは CI（層 1）にある。

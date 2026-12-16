@@ -17,8 +17,11 @@ if ! command -v cargo >/dev/null 2>&1; then
   exit 0
 fi
 
-# fmt だけを走らせる。clippy / test は重く、commit のたびに走らせると
+# 全体の clippy / test は重く、commit のたびに走らせると
 # 小さく刻む commit が避けられる。そちらは pre-push が持つ。
+echo "pre-commit: dependencies"
+bash harness/githooks/check-dependencies
+
 echo "pre-commit: fmt"
 if ! cargo fmt --check; then
   echo "pre-commit: 整形の差分があります。'cargo fmt' をかけて、直した分を stage し直してください" >&2

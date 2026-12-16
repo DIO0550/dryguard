@@ -18,6 +18,7 @@
 | `plan-completion-check.sh` | `PreToolUse`（`plan-impact-check.sh` と同じ MCP ツール） | 計画の見出しを持つ本文に `完了条件の確かめ方: <コマンド> → <期待する出力>` の行が無い・形が崩れている・どの行も 0 件しか待たないなら exit 2 で止める。条件で足りているかは見ない |
 | `issue-comment-count-check.sh` | `PreToolUse`（`mcp__github__add_issue_comment` / `update_issue_comment` / `issue_write`） | 本文に「N 件」「N 箇所」などの数があるのに `数の出どころ:` の行が無ければ exit 2 で止める。数が正しいかは見ない |
 | `post-merge-review.sh` | `PostToolUse`（`mcp__github__merge_pull_request` / `Bash`） | PR のマージ（MCP のマージか `gh pr merge`）を検知したら、Issue への追記と `harness/records/pr-<N>.md` の記録を `additionalContext` で促す。止めない |
+| `pre-edit-dependencies.sh` | `PreToolUse`（`Edit` / `Write` / `MultiEdit`） | `src/` の Rust ファイルに対して編集後の候補を検査し、逆依存や検査失敗なら exit 2 で書き込みを止める |
 | `post-edit-rust.sh` | `PostToolUse`（`Edit` / `Write` / `MultiEdit`） | `.rs` を編集したら、そのクレートに `cargo fmt` をかけ、`cargo clippy` が落ちたら診断を exit 2 で返す |
 
 ## `pre-push-check.sh` — 層 2 との違いは発火条件だけ
@@ -44,7 +45,15 @@ git の作業ツリーでない。`cargo` が無い環境は `harness/githooks/p
 **タイムアウトは 600 秒**（`.claude/settings.json`）。`cargo test` がビルドから始まると
 長くかかるので、既定に頼らず明示する。超えたときはフェイルオープンで通る。
 
-## `post-edit-rust.sh` — 最速のフィードバック
+## `pre-edit-dependencies.sh` — 編集前に依存方向を検査する
+
+編集候補だけを [本体と共通の検査](../../harness/architecture/src/lib.rs) に渡す。
+本体をコンパイルせずに検査するので、既存の違反を解消する編集もできる。
+検査には Cargo と jq が必要。jq が無いときは python3 で対象を判定し、対象ファイルだけを止める。
+どちらも無いときは警告して通す。タイムアウトや Bash 経由の編集などで事前検査が走らない場合も、
+Git の pre-commit で index を、pre-push と CI でクレート全体を検査する。
+
+## `post-edit-rust.sh` — 編集後の整形と診断
 
 **ゲートではない。** 発火しない環境では即時性だけが失われ、同じ検査は
 `pre-push-check.sh` / 層 2 / 層 1 が拾う。exit 2 は診断を Claude に返すだけで、
@@ -83,8 +92,7 @@ push の前に `echo hook-canary` を 1 度実行する。**止められれば**
   stdin の JSON を正規表現で読み、`command` の値が `echo hook-canary` そのもののときだけ当てる
 - **`jq` が在っても `jq` では読まない。** 環境によって判定の経路が変わると、同じ入力で答えが割れうる
 - **止めたとき、他のフックが使う `jq` / `cargo` が無ければその名前も出す。** 発火していても、
-  それらが欠けていれば他のフックは黙って素通りする。**`python3` は見ない** — このリポジトリの
-  フックは呼ばないので、欠けていても素通りするフックが無い
+  それらが欠けていれば一部のフックは黙って素通りする。`python3` は jq があれば不要なので検査しない
 - **止め方は exit 2 と stderr。** stdout に `permissionDecision` の JSON を出す形は、
   組み立てを誤ると非ブロック扱いで黙って通る
 
@@ -201,6 +209,7 @@ JSON の文字列なので、`hook-canary.sh` のように組み込みの正規�
 
 ```bash
 bash .claude/hooks/pre-push-check-test.sh
+bash harness/architecture/hooks-test.sh
 bash .claude/hooks/post-edit-rust-test.sh
 bash .claude/hooks/hook-canary-test.sh
 bash .claude/hooks/session-url-notice-test.sh

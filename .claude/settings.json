@@ -81,6 +81,16 @@
             "command": "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/hook-canary.sh\""
           }
         ]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"${CLAUDE_PROJECT_DIR:-.}/.claude/hooks/pre-edit-dependencies.sh\"",
+            "timeout": 120
+          }
+        ]
       }
     ],
     "PostToolUse": [
