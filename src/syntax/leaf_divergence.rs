@@ -140,8 +140,9 @@ enum Spelling {
     /// チャンクが束縛した名前。**一貫した付け替えは違いに数えない。**
     Bound(String),
     /// それ以外の葉（外を指す名前・リテラル・子を持たない構文ノード）。綴りで比べる。
-    /// 補間を持つ文字列は、補間の区間を綴り直したもの（[`literal_spelling_of`]）。Swift の
-    /// 複数行の文字列は、さらに閉じる区切りの字下げを外したもの（[`swift_dedented_spelling_of`]）。
+    /// Swift と TypeScript / TSX の補間は、確定できた区間を綴り直す（[`literal_spelling_of`]）。
+    /// Swift の複数行の文字列は閉じる区切りの字下げを外し（[`swift_dedented_spelling_of`]）、
+    /// Java のテキストブロックは付随する空白を外す（[`java_text_block_spelling_of`]）。
     Fixed(String),
 }
 
@@ -405,14 +406,14 @@ impl<'tree> SpellingContext<'tree, '_> {
         Spelling::Fixed(text)
     }
 
-    /// リテラル 1 つの綴り。Swift の複数行の文字列は、閉じる区切りの前の空白を各行から外す
-    /// （[`swift_dedented_spelling_of`]）。外せない形は外す前の綴りを返す。
-    ///
-    /// **文法で Swift に限る。** 種別名は文法ごとの名前で、`raw_string_literal` は Rust と共有する。
-    /// 今は種別と綴りの形でも他の文法は外れるが、字下げの規則は Swift のものなので、文法の更新で
-    /// 種別名や綴りの形が重なっても当てない（漏れても外さない側＝ `REVIEW` 側に倒れる）。
+    /// 複数行の文字列は文法ごとの規則で字下げを外す。外せない形は元の綴りで比べる。
+    /// 種別名は文法間で重なるため、別の言語に同じ規則を適用しない。
     fn literal_spelling_of(&self, node: Node<'_>) -> String {
         let spelling = literal_spelling_of(node, self.source);
+        let java_string = self.grammar == Grammar::Java && node.kind() == "string_literal";
+        if java_string {
+            return java_text_block_spelling_of(&spelling).unwrap_or(spelling);
+        }
         let swift_multi_line =
             self.grammar == Grammar::Swift && SWIFT_MULTI_LINE_STRING_KINDS.contains(&node.kind());
         if !swift_multi_line {
@@ -438,6 +439,63 @@ const SWIFT_MULTI_LINE_STRING_KINDS: [&str; 2] =
 
 /// 複数行の文字列を開く・閉じる区切りの引用符。
 const MULTI_LINE_QUOTES: &str = "\"\"\"";
+
+/// Java のテキストブロックから付随する空白を外した綴り（JLS §3.10.6）。
+/// 区切り・開始行を確認できない場合や、事前変換で行の形が変わりうる Unicode エスケープ、
+/// 式の中の空白まで外してしまう補間を含む場合は `None`。エスケープの値は解釈しない。
+fn java_text_block_spelling_of(spelling: &str) -> Option<String> {
+    let block = spelling
+        .strip_prefix(MULTI_LINE_QUOTES)?
+        .strip_suffix(MULTI_LINE_QUOTES)?;
+    // 連続するバックスラッシュは対で消費する。パスの \\users は Unicode エスケープではない。
+    let uncertain_content = block
+        .split("\\\\")
+        .any(|part| part.contains("\\u") || part.contains("\\{"));
+    if uncertain_content {
+        return None;
+    }
+
+    let normalized = block.replace("\r\n", "\n").replace('\r', "\n");
+    let (opening, content) = normalized.split_once('\n')?;
+    if !opening.trim_matches([' ', '\t', '\x0c']).is_empty() {
+        return None;
+    }
+
+    // 閉じ区切りが行頭なら最後の空行が最小幅を 0 にする。lines() ではその行が消える。
+    let mut lines = content.rsplit('\n');
+    let last = lines.next()?;
+    let nonblank = lines.filter(|line| !line.trim_start_matches(is_java_whitespace).is_empty());
+    let indentation = nonblank.chain([last]).map(java_indentation_of).min()?;
+
+    let mut dedented = MULTI_LINE_QUOTES.to_owned();
+    for line in content.split('\n') {
+        dedented.push('\n');
+        dedented.extend(
+            line.trim_end_matches(is_java_whitespace)
+                .chars()
+                .skip(indentation),
+        );
+    }
+    dedented.push_str(MULTI_LINE_QUOTES);
+    Some(dedented)
+}
+
+/// Java のテキストブロックの行頭の空白文字数。タブも全角空白も 1 文字と数える。
+fn java_indentation_of(line: &str) -> usize {
+    line.chars()
+        .take_while(|&ch| is_java_whitespace(ch))
+        .count()
+}
+
+/// Java の Character.isWhitespace。Rust と異なり、情報区切りを含み、
+/// 非改行スペースと NEXT LINE は含まない。
+fn is_java_whitespace(ch: char) -> bool {
+    match ch {
+        '\u{1c}'..='\u{1f}' => true,
+        '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}' => false,
+        _ => ch.is_whitespace(),
+    }
+}
 
 /// 生文字列の区切りに付ける記号。
 const EXTENDED_DELIMITER: char = '#';
@@ -2115,18 +2173,131 @@ mod tests {
     }
 
     #[test]
-    fn test_leaves_of_java_text_blocks_differing_only_in_indentation_diverge() {
-        // Java のテキストブロック（`string_literal`）は外す規則が Swift と違う。書かれたとおりに比べる
+    fn test_leaves_of_java_text_blocks_differing_only_in_indentation_do_not_diverge() {
         let divergence = java_divergence(
             "class C {\n    String f() {\n        return \"\"\"\n            q\n            \"\"\";\n    }\n}",
             "class C {\n    String f() {\n            return \"\"\"\n                q\n                \"\"\";\n    }\n}",
         );
 
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    /// 三重引用符の間に指定したソースを入れ、メソッドの葉の違いを返す。
+    fn java_text_block_divergence(left: &str, right: &str) -> Vec<String> {
+        let method =
+            |block: &str| format!("class C {{ String f() {{ return \"\"\"{block}\"\"\"; }} }}");
+        java_divergence(&method(left), &method(right))
+    }
+
+    #[test]
+    fn test_java_text_block_uses_the_shallowest_nonblank_line_when_the_closer_is_deeper() {
+        let divergence = java_text_block_divergence("\n    a\n\n  b\n      ", "\n   a\n  \n b\n ");
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_java_text_block_retains_indentation_beyond_the_closing_line() {
+        let divergence = java_text_block_divergence("\n  q\n", "\n  q\n ");
+
+        assert_eq!(divergence, vec!["\"\"\"\n  q\n\"\"\" ↔ \"\"\"\n q\n\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_retains_relative_indentation_with_an_inline_closer() {
+        let divergence = java_text_block_divergence("\n   a\n  b", "\n  a\n  b");
+
+        assert_eq!(divergence, vec!["\"\"\"\n a\nb\"\"\" ↔ \"\"\"\na\nb\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_preserves_the_final_line_break() {
+        let divergence = java_text_block_divergence("\n  q\n  ", "\n  q");
+
+        assert_eq!(divergence, vec!["\"\"\"\nq\n\"\"\" ↔ \"\"\"\nq\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_preserves_blank_lines_in_empty_content() {
+        let divergence = java_text_block_divergence("\n  \n  ", "\n  ");
+
+        assert_eq!(divergence, vec!["\"\"\"\n\n\"\"\" ↔ \"\"\"\n\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_normalizes_line_breaks_before_stripping_whitespace() {
+        let divergence = java_text_block_divergence(" \t\x0c\r\n  a \t\r  b  \r\n  ", "\na\nb\n");
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_java_text_block_counts_each_whitespace_character_once() {
+        for indent in ["\t", "\u{3000}"] {
+            let block = format!("\n{indent}あ\n  b\u{1c}\n  ");
+            assert_eq!(
+                java_text_block_divergence(&block, "\nあ\n b\n"),
+                vec!["identical"],
+                "indent = {indent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_java_text_block_preserves_nonbreaking_spaces() {
+        let divergence = java_text_block_divergence("\n  q\u{a0}", "\n  q ");
+
+        assert_eq!(divergence, vec!["\"\"\"\nq\u{a0}\"\"\" ↔ \"\"\"\nq\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_compares_escape_spellings_without_decoding_them() {
+        let divergence = java_text_block_divergence("\n  a\\sb", "\n  a b");
+
+        assert_eq!(divergence, vec!["\"\"\"\na\\sb\"\"\" ↔ \"\"\"\na b\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_text_block_keeps_the_source_when_unicode_escapes_can_change_lines() {
+        let divergence = java_text_block_divergence("\n  a\\u000ab", "\n a\\u000ab");
+
         assert_eq!(
             divergence,
-            vec![
-                "\"\"\"\n            q\n            \"\"\" ↔ \"\"\"\n                q\n                \"\"\""
-            ]
+            vec!["\"\"\"\n  a\\u000ab\"\"\" ↔ \"\"\"\n a\\u000ab\"\"\""]
         );
+    }
+
+    #[test]
+    fn test_java_text_block_keeps_the_source_for_interpolated_expressions() {
+        let divergence = java_text_block_divergence("\n  \\{x}", "\n \\{x}");
+
+        assert_eq!(
+            divergence,
+            vec!["\"\"\"\n  \\{x}\"\"\" ↔ \"\"\"\n \\{x}\"\"\""]
+        );
+    }
+
+    #[test]
+    fn test_java_text_block_escaped_backslashes_do_not_start_unicode_escapes() {
+        let divergence = java_text_block_divergence("\n  C:\\\\users", "\n C:\\\\users");
+
+        assert_eq!(divergence, vec!["identical"]);
+    }
+
+    #[test]
+    fn test_java_text_block_keeps_the_source_when_the_opening_line_contains_text() {
+        let divergence = java_text_block_divergence("x\n  a", "x\n a");
+
+        assert_eq!(divergence, vec!["\"\"\"x\n  a\"\"\" ↔ \"\"\"x\n a\"\"\""]);
+    }
+
+    #[test]
+    fn test_java_string_literals_keep_their_leading_spaces() {
+        let divergence = java_divergence(
+            "class C { String f() { return \" q\"; } }",
+            "class C { String f() { return \"q\"; } }",
+        );
+
+        assert_eq!(divergence, vec!["\" q\" ↔ \"q\""]);
     }
 }
