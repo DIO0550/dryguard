@@ -73,7 +73,7 @@ n² 比較になるため、規模が問題になった時点で MinHash/LSH ま
 
 - **型シグネチャの正規化比較**: hover から取得し、引数名を捨てて型構造で比較。ジェネリクスは単一化を試みる
 - **コールグラフ比較**: callHierarchy/outgoingCalls で呼び出し先集合を取り、依存モジュール・型の重なりを測る
-- **参照元比較**: references で呼び出し元を取り、それが属するモジュール/ディレクトリ (= ドメイン) を比較。Rust はテスト属性の関数や単純な `cfg(test)` の範囲内の参照を除く。Swift はテストフレームワークの import か、静的に読める SwiftPM マニフェストから除外する（`rules/naming.md` の `reference`）。候補を含める `--include-tests` とは独立。参照元を読み取れないときは部分集計せず、理由付きで測れないとする
+- **参照元比較**: references で呼び出し元を取り、それが属するモジュール/ディレクトリ (= ドメイン) を比較。Rust はテスト属性の関数や単純な `cfg(test)` の範囲内の参照を除く。Swift はテストフレームワークの import か、静的に読める SwiftPM マニフェストから除外する。Java は最寄りのプロジェクト直下の `src/test/java` 以下からの参照を除く（`rules/naming.md` の `reference`）。候補を含める `--include-tests` とは独立。参照元を読み取れないときは部分集計せず、理由付きで測れないとする
 - Rust は直接囲む impl の対象型・型変数・境界をメソッドの比較に使う。Self とレシーバは対象型へ置換し、型変数は impl / メソッドの束縛元を区別して改名する。直接囲む trait impl に定義された Self::Item と完全修飾形は trait の宣言元を確認して RHS を展開し、impl 型変数と GAT の型引数を代入する。inherent impl・別 trait の impl の中の完全修飾形は implementation で trait の impl を集め、境界を持たず、型変数に使用側の型変数か具体的な型を当てはめるだけで対象型と trait 引数が一致する 1 つ（境界の無い blanket impl を含む）を選んで展開する。関連型 RHS の Self は使用側の impl の対象型を代入する。関連型 RHS の中の投影は RHS を書いた impl を使用側として再帰して開き、入れ子の投影（`<<Self as T>::Item as O>::Out`）は 1 段目が具体的な型に閉じたときだけ型パラメータを持たない 2 段目の impl を選ぶ。trait impl の中の短縮形（Self::Item）が supertrait の関連型を指すなら、supertrait の閉包で definition の所有 trait 以外にその名前を宣言する trait が無いときに、所有 trait の impl を同じ規則で選ぶ。型引数を書いた supertrait・境界を持つ impl の選択と const generics は未対応（inherent impl・無関係な trait の impl の中の短縮形と短縮形の入れ子は rustc が拒否する）
 - Swift は引数のラベルを型の一部として残し、内部名を落とす。`T?` / `[T]` / `[K: V]` / `()` は、標準ライブラリを指すと辿れた `Optional` / `Array` / `Dictionary` / `Void` と同じ形にする。レシーバと `init` の値の型は直接囲む型にし、制約付きの extension（`extension Array<Int>` / `extension [Int]` / `extension Array where Element == Int`）は型引数と `where` もレシーバの側に足す。型引数のないレシーバでは、definition が指す利用者の型宣言から型変数を補い、関数の型変数と区別する（別ファイルの拡張を含む、#523）。型名は definition で辿って宣言の場所で比べる。標準ライブラリ以外では、sourcekit-lsp の既知の生成パスから宣言を辿れ、ファイル名と内容が一致すれば、一時ディレクトリを無視して同じインタフェース内の宣言位置を比べる（#522、[照合条件](../rules/architecture.md)）。利用者のソースと sourcekit-lsp の生成インタフェース（標準ライブラリ・Foundation など）の最上位にある `typealias` は右辺へ開き、ジェネリックな `typealias` は使用側の型引数を当てはめる（境界を持つ宣言に型変数を当てる形・型変数を持ちうる宣言の中の `typealias`・生成インタフェースの中で字下げされた `typealias`・右辺を綴らない `typealias`（`NSRange` など。右辺を利用者が書けない標準ライブラリの `AnyObject` だけは宣言の場所で比べる）・ツールチェーンの `.swiftinterface` の `typealias` は、理由付きで測れないとする）
 - Swift のメタタイプ（`X.Type` / `P.Protocol`）は基底型の形をメタタイプの構造として比較する。`(any P.Type).Type` の基底に書いた `any` は保持し、メタタイプの基底の直下以外の `any` は外して比べる（`any P` と `P` は同じ existential を指す）。基底型の名前は宣言を辿り、型変数にはエイリアス展開時に型引数を当てはめる。型の深さと展開に上限を設け、上限を超える場合や sourcekit-lsp が definition に宣言の場所を返さない場合は理由付きで測れないとする
@@ -160,7 +160,7 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 
 - Python / Java / Swift を、TypeScript・Rust と同じ 3 ステージ（候補抽出 → 意味情報収集 → 分類）で扱う (Issue #360)
 - 「LSPサーバを差し替えれば他言語も足せる設計にしておく」（「何を作るか」）を、実際に 3 言語足して確かめる回でもある
-- 参照元のテスト範囲の除外（Rust の `syntax::rust_test_scope` に当たるもの）は、各言語の実コーパスで、テスト内の参照が呼び出し元ドメインを歪めるかを測ってから起こす。Swift はテストフレームワークの import（`syntax::swift_test_source`、#520）と SwiftPM のテストターゲット（`syntax::swift_package`、#554）を印にする。Java はテストからの参照も数える。下の実測で判定への影響を確認した（#624）
+- 参照元のテスト範囲の除外（Rust の `syntax::rust_test_scope` に当たるもの）は、各言語の実コーパスで、テスト内の参照が呼び出し元ドメインを歪めるかを測ってから起こす。Swift はテストフレームワークの import（`syntax::swift_test_source`、#520）と SwiftPM のテストターゲット（`syntax::swift_package`、#554）を印にする。Java は下の実測を受けて、Maven 標準配置の `src/test/java` を使う（#624）
 
 進め方は 2 段。
 
@@ -168,6 +168,8 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 2. **言語ごと**: Phase 4（Rust、Issue #37 → #41）と同じ順で縦に通す。Stage 1（grammar・チャンク・正規化・import・葉の綴り）→ 走査と CLI → Stage 2（サーバ・CI・型シグネチャ）→ 実コーパスで測る。言語の順番は決めない（3 言語は互いに独立で、準備だけが共通の前提）
 
 #### Java の実コーパス
+
+**変更前の測定（#396）**。この時点では、比較候補からテストメソッドを外しても、テストからの参照を呼び出し元に数えていた。
 
 [Apache Commons CLI 1.6.0](https://github.com/apache/commons-cli/tree/0d29a55998aa52be8832497527e266630f97c371)（Maven 単一モジュール）のルートを対象に、dryguard `a3ede60` の release ビルドを使い、`dryguard scan corpus --lang java --explain --format json` を実行した（`corpus` はチェックアウト先）。環境は GitHub Actions の Ubuntu、Temurin 25.0.5.1、jdtls 1.63.0。[Issue #396](https://github.com/DIO0550/dryguard/issues/396) に手順と[計測ログ](https://github.com/DIO0550/dryguard/actions/runs/50494417148/job/155803922025)を記録した。
 
@@ -184,7 +186,7 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 
 テストを含む初回の走査は 39.73 秒。stdio の中継で測ると、jdtls への `initialize` 送信から最後の解析応答まで 38.78 秒、要求の応答待ちにサーバからフレームが届かなかった最長の間隔は 4.60 秒（`initialize` 中）だった。終了処理はこの区間に含めない。
 
-**テストからの参照**（#624）。候補は本番同士 243 組、本番とテスト 9 組、テスト同士 18 組。注釈のないヘルパーなどは比較対象に残る。本番同士の候補はテスト退避の前後でファイル・行番号まで一致した。このうち呼び出し元を測れた 205 組中 175 組にテストからの参照があった。退避すると 140 組が `no-references` になり、両方で測れたうち 29 組は重なりが変わった。呼び出し元の傾きが変わったのは 150 組。最終判定は EXTRACT-CANDIDATE の 2 組と DO-NOT-EXTRACT の 7 組が REVIEW に変わった。
+**変更前のテスト参照の影響**。候補は本番同士 243 組、本番とテスト 9 組、テスト同士 18 組。注釈のないヘルパーなどは比較対象に残る。本番同士の候補はテスト退避の前後でファイル・行番号まで一致した。このうち呼び出し元を測れた 205 組中 175 組にテストからの参照があった。退避すると 140 組が `no-references` になり、両方で測れたうち 29 組は重なりが変わった。呼び出し元の傾きが変わったのは 150 組。最終判定は EXTRACT-CANDIDATE の 2 組と DO-NOT-EXTRACT の 7 組が REVIEW に変わった。
 
 **ソースとの照合**。以下はテストを含む走査での例で、位置は `src/main/java/org/apache/commons/cli/` 以下。偽陽性は、共通化する処理がすでに別メソッドにあるか、共通部分が小さく、まとめると異なる条件や状態更新を持ち込むと判断した例（#625）。標本から全体の誤検出率は求めていない。
 
@@ -201,6 +203,16 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 | `DefaultParser.java:347 / 380` | EXTRACT-CANDIDATE | 妥当。`=` の有無にかかわらず、長いオプション名の候補から曖昧さを判定する部分が重複する。 |
 
 `Option.java` のメソッドを一つずつ同名のクラスに抜き出して別途走査すると、`getArgName`・`setArgName`・`hashCode` は `undersized chunk` になり、`equals` と引数なしの `getValue` は比較対象に残った。定型かどうかをメソッド名だけでは決めていない。
+
+**テスト参照を除いた再測定（[#624](https://github.com/DIO0550/dryguard/issues/624)）**。同じコーパス・JDK・jdtls・走査コマンドで [dryguard `e5467e2`](https://github.com/DIO0550/dryguard/commit/e5467e215b65ef373abd50ce86e6b3d6270e4199) を[再測定した](https://github.com/DIO0550/dryguard/actions/runs/50499201984/job/155818555715)。参照元の最寄りのプロジェクト直下の `src/test/java` からの参照を、注釈のないヘルパーも含めて集計前に除いた。候補を選ぶ条件は変えていない。
+
+| 集計対象 | 候補 | 呼び出し元の measured / no-references | EXTRACT-CANDIDATE / DO-NOT-EXTRACT / REVIEW |
+|---|---:|---:|---:|
+| テストを含むルートの全候補 | 270 | 65 / 205 | 10 / 0 / 260 |
+| うち本番同士 | 243 | 65 / 178 | 10 / 0 / 233 |
+| `src/test` を退避 | 243 | 65 / 178 | 10 / 0 / 233 |
+
+本番同士の候補を両側のファイルと行番号で突き合わせると、退避前後で呼び出し元のドメイン・件数・重なり・測れない理由と最終判定がすべて一致した（`MAIN 243 0 0`、`CHANGES Counter()`）。変更前に退避で判定が変わった 9 組は、テストを置いたままでも `no-references` で REVIEW になった。`OptionBuilder.java:162 / 198` は両側、`HelpFormatter.java:901` と `Option.java:840` は前者だけがテストからの参照しか持たなかった。
 
 #### Swift の実コーパス（Issue #408）
 
@@ -284,7 +296,7 @@ Issue #521 では、Swift Argument Parser 1.6.1（`309a47b`）を修正前（`cb
 | CI | `.github/workflows/rust.yml` の「LSP サーバ」「rust-analyzer」の段 | サーバの導入。npm 配布なら「LSP サーバ」の段に倣う（`harness/deps/resolve-node.sh` と `pnpm-lock.yaml`）。それ以外は「rust-analyzer」の段に倣い、版を固定して取り sha256 で確かめる | 「LSP サーバ」が `pnpm install --frozen-lockfile` で typescript-language-server、「rust-analyzer」が curl と `sha256sum --check` で rust-analyzer |
 | テスト | 実サーバのテスト（TypeScript は `tests/semantics.rs`、Rust は `tests/rust_lsp.rs`、Swift は `tests/swift_lsp.rs`）・`tests/language_cli.rs`・`tests/fixtures/` | 実サーバのテスト（`#[ignore]`、CI の `cargo test -- --ignored` が走らせる）・CLI の言語の振り分け・フィクスチャ | 言語ごと |
 
-**触らなくてよいもの**: `semantics::caller_domain` の `ReferenceSources::is_test` は grammar の網羅 `match` で、Rust と Swift 以外の参照を除かない。新しい言語は variant を足した時点でコンパイラがここを指すので、TypeScript と同じく全部数えるか、テスト参照の除外を足すかを決める（上のスコープ外どおり、測ってから足す）。`codebase::typescript_paths_of` と `pipeline::scan_of` は名前どおり TypeScript 専用の入口で、**`SourceLanguage::accepts` を網羅 `match` に直した後なら**言語を足しても黙って倒れない（直す前は `grammar != Grammar::Rust` なので、新しい言語のファイルまで拾う）。
+**触らなくてよいもの**: `semantics::caller_domain` の `ReferenceSources::is_test` は grammar の網羅 `match` で、Rust・Swift・Java でテストからの参照を除く。新しい言語は variant を足した時点でコンパイラがここを指すので、TypeScript と同じく全部数えるか、テスト参照の除外を足すかを決める（上のスコープ外どおり、測ってから足す）。`codebase::typescript_paths_of` と `pipeline::scan_of` は名前どおり TypeScript 専用の入口で、**`SourceLanguage::accepts` を網羅 `match` に直した後なら**言語を足しても黙って倒れない（直す前は `grammar != Grammar::Rust` なので、新しい言語のファイルまで拾う）。
 
 **コード以外で言語を並べている場所**も同じ回に直す: `README.md`（`--lang`・`--include-tests`・拡張子・サーバ）、`AGENTS.md`「プロジェクト構成」（外部依存・LSP サーバ）、この計画書の「CLI 仕様 (案)」と「技術スタック」、`rules/naming.md` の語彙表（`grammar`・`test function`・`project marker`・`language id`）。
 

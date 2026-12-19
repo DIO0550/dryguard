@@ -771,7 +771,7 @@ let package = Package(name: "Shop", targets: [
             };
             callers
         };
-        let left = counted(&[test, shop, other, shop]);
+        let left = counted(&[test, shop, other, shop, test]);
         let right = counted(&[shop, test]);
         assert_eq!(
             left.references_per_domain(),

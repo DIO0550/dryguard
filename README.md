@@ -129,7 +129,8 @@ Java の候補は jdtls に型シグネチャ・呼び出し元・呼び出し�
 jdtls 1.63.0 は JDK 25 が要る。呼び出し先は問い合わせのたびにサーバが作業（題 `Background task`）を始めて終えるが、その作業は答えを捨てる理由にしないので、呼び出し先を数えられる。
 呼び出し元は印（`pom.xml` / `build.gradle` / `build.gradle.kts`）の外のファイルでは尋ねない（`pom.xml` の無いディレクトリでは別ファイルの参照元が返らないことを実測した。Gradle は未確認）。
 [Apache Commons CLI 1.6.0 の実測](docs/dryguard-plan.md#java-の実コーパス)では、52 ファイルから残った候補 270 組すべてで型シグネチャを測れた。単一化できたのは 17 組。`--explain --format json` では `type-signature-match` の `value.status` が `measured` のときに `value.unifiable` で可否を読める。
-Java ではテストメソッドを比較対象から外しても、テストからの参照は呼び出し元に数える。この例で `src/test` を退避すると、本番同士の 243 組のうち 9 組で判定が変わった（#624）。
+呼び出し元を数えるときは、参照元から見て最寄りの印があるディレクトリの `src/test/java` 以下を除く。注釈のないヘルパーも除き、同じパッケージの `src/main/java` からの参照は残す。独自のテスト配置は検出せず、ファイル名やテスト注釈だけでは除かない。`--include-tests` で比較候補にテストを含めても、この数え方は変わらない。
+Apache Commons CLI の本番同士の 243 組で、`src/test` を退避したときとの判定の差は、変更前の 9 組から 0 組になった（#624）。
 
 `.swift` は関数・メソッド・`init` / `deinit` をチャンクにする。
 Swift の候補は sourcekit-lsp に型シグネチャ・呼び出し元・呼び出し先を尋ねる。型シグネチャは引数のラベルを型の一部として残し（内部名は落とす）、型名は definition で宣言まで辿り、宣言の場所で比べる。標準ライブラリ以外では、sourcekit-lsp の既知の生成パスから宣言を辿れ、ファイル名と内容が同じときに一時ディレクトリの差を無視する。標準ライブラリへ辿れた `Swift.Int` は `Int` と重ねる。ほかのモジュールで修飾した型名（`Foundation.Date` / 自分のモジュールの `Shop.Ledger`）は、ファイルの直下の型の宣言へ辿れれば修飾しない形と重ねる（入れ子の型の `Shop.Ledger.Entry` は `Ledger` を残す）。宣言ファイルが読めないなどの理由で、修飾がモジュールか囲む型かを区別できないときは「測れない」とする。詳細は [Swift の型解決](rules/architecture.md) を参照。`typealias` は右辺へ開く（連鎖も辿り、ジェネリックな `typealias` は使用側の型引数を当てはめる）。標準ライブラリやフレームワークの `typealias`（`Codable` / `TimeInterval` など）も、sourcekit-lsp が生成したインタフェースの最上位にあれば開く。境界を持つジェネリックな `typealias` に型変数を当てる形・`where` 節を持つ `typealias`・型変数を持ちうる宣言（`extension` / `protocol` / ジェネリックな型）の中の `typealias`・生成インタフェースで型の中に書かれた `typealias`（`Array.Index` など）・右辺を綴らない `typealias`（`NSRange` など。標準ライブラリの `AnyObject` は宣言の場所で比べる）はまだ開かないので、それらを通る型シグネチャは「測れない」になる。
