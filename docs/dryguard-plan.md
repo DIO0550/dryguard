@@ -160,12 +160,47 @@ inventory = ["src/inventory/**", "src/**/product*.ts"]
 
 - Python / Java / Swift を、TypeScript・Rust と同じ 3 ステージ（候補抽出 → 意味情報収集 → 分類）で扱う (Issue #360)
 - 「LSPサーバを差し替えれば他言語も足せる設計にしておく」（「何を作るか」）を、実際に 3 言語足して確かめる回でもある
-- 参照元のテスト範囲の除外（Rust の `syntax::rust_test_scope` に当たるもの）は、各言語の実コーパスで、テスト内の参照が呼び出し元ドメインを歪めるかを測ってから起こす。Swift はテストフレームワークの import（`syntax::swift_test_source`、#520）と SwiftPM のテストターゲット（`syntax::swift_package`、#554）を印にする。Java は未測定で、すべて数える
+- 参照元のテスト範囲の除外（Rust の `syntax::rust_test_scope` に当たるもの）は、各言語の実コーパスで、テスト内の参照が呼び出し元ドメインを歪めるかを測ってから起こす。Swift はテストフレームワークの import（`syntax::swift_test_source`、#520）と SwiftPM のテストターゲット（`syntax::swift_package`、#554）を印にする。Java はテストからの参照も数える。下の実測で判定への影響を確認した（#624）
 
 進め方は 2 段。
 
 1. **準備（言語に依存しない）**: 「Rust か、そうでなければ TypeScript」の 2 択で書かれた分岐を、網羅 `match` か grammar ごとに引く並びに直す。3 つ目の grammar を足したとき、2 択のままだと**コンパイルエラーにならずに TypeScript 側へ倒れる**。先に直すと、言語ごとの作業は「variant を足して、コンパイラが指す場所を埋める」形になる
 2. **言語ごと**: Phase 4（Rust、Issue #37 → #41）と同じ順で縦に通す。Stage 1（grammar・チャンク・正規化・import・葉の綴り）→ 走査と CLI → Stage 2（サーバ・CI・型シグネチャ）→ 実コーパスで測る。言語の順番は決めない（3 言語は互いに独立で、準備だけが共通の前提）
+
+#### Java の実コーパス
+
+[Apache Commons CLI 1.6.0](https://github.com/apache/commons-cli/tree/0d29a55998aa52be8832497527e266630f97c371)（Maven 単一モジュール）のルートを対象に、dryguard `a3ede60` の release ビルドを使い、`dryguard scan corpus --lang java --explain --format json` を実行した（`corpus` はチェックアウト先）。環境は GitHub Actions の Ubuntu、Temurin 25.0.5.1、jdtls 1.63.0。[Issue #396](https://github.com/DIO0550/dryguard/issues/396) に手順と[計測ログ](https://github.com/DIO0550/dryguard/actions/runs/50494417148/job/155803922025)を記録した。
+
+| JSON の集計項目 | テストを含むルート | `src/test` を退避 |
+|---|---:|---:|
+| ファイル / 比較対象のチャンク | 52 / 195 | 23 / 173 |
+| 外した `test function` / `undersized chunk` | 317 / 101 | 0 / 100 |
+| 候補ペア | 270 | 243 |
+| EXTRACT-CANDIDATE / DO-NOT-EXTRACT / REVIEW | 12 / 7 / 251 | 10 / 0 / 233 |
+| 型シグネチャの measured / unmeasurable / not-asked | 270 / 0 / 0 | 243 / 0 / 0 |
+| measured のうち単一化可能 / 単一化不能 | 17 / 253 | 17 / 226 |
+| 呼び出し元の measured / no-references | 215 / 55 | 65 / 178 |
+| 呼び出し先の measured / no-callees | 216 / 54 | 189 / 54 |
+
+テストを含む初回の走査は 39.73 秒。stdio の中継で測ると、jdtls への `initialize` 送信から最後の解析応答まで 38.78 秒、要求の応答待ちにサーバからフレームが届かなかった最長の間隔は 4.60 秒（`initialize` 中）だった。終了処理はこの区間に含めない。
+
+**テストからの参照**（#624）。候補は本番同士 243 組、本番とテスト 9 組、テスト同士 18 組。注釈のないヘルパーなどは比較対象に残る。本番同士の候補はテスト退避の前後でファイル・行番号まで一致した。このうち呼び出し元を測れた 205 組中 175 組にテストからの参照があった。退避すると 140 組が `no-references` になり、両方で測れたうち 29 組は重なりが変わった。呼び出し元の傾きが変わったのは 150 組。最終判定は EXTRACT-CANDIDATE の 2 組と DO-NOT-EXTRACT の 7 組が REVIEW に変わった。
+
+**ソースとの照合**。以下はテストを含む走査での例で、位置は `src/main/java/org/apache/commons/cli/` 以下。偽陽性は、共通化する処理がすでに別メソッドにあるか、共通部分が小さく、まとめると異なる条件や状態更新を持ち込むと判断した例（#625）。標本から全体の誤検出率は求めていない。
+
+| 位置 | 判定 | 読み取れたこと |
+|---|---|---|
+| `DefaultParser.java:575 / 633` | EXTRACT-CANDIDATE | 偽陽性。`isArgument` は `isOption` を呼んで結果を反転し、負数も許す。すでに共通部分を呼び出している。 |
+| `DefaultParser.java:734 / 748` | EXTRACT-CANDIDATE | 偽陽性。引用符を外す設定が未指定のときに結果が逆になる。変換はすでに `Util` に委譲している。 |
+| `Option.java:422 / 451` | EXTRACT-CANDIDATE | 偽陽性。格納時の個数上限と、値を処理する前の引数禁止をそれぞれ検査する。 |
+| `Options.java:276 / 288` | EXTRACT-CANDIDATE | 偽陽性。ハイフンの除去は共通化済み。長い名前だけを探すか、短い名前も探すかが違う。 |
+| `PosixParser.java:210 / 232` | EXTRACT-CANDIDATE | 偽陽性。非オプションで区切りを挿入する処理と、現在のオプションを更新する処理。末尾のトークン追加は共通。 |
+| `OptionBuilder.java:162 / 198` | EXTRACT-CANDIDATE | テストからの参照だけで重なり 1。後者だけが省略可否も設定する。退避後は REVIEW。 |
+| `OptionBuilder.java:248 / 260` | REVIEW | 同じパッケージの `Option` を使うクラスで import はなく `no-declarations`。構造類似度は 1 でも代入先の `argName` と `description` の違いを拾う。 |
+| `CommandLine.java:180 / 209` | REVIEW | 部分的な共通化の見落とし。引数が `Option` と `String` で単一化できないが、値が 1 個なら文字列 `"true"` を補う処理は同じ。 |
+| `DefaultParser.java:347 / 380` | EXTRACT-CANDIDATE | 妥当。`=` の有無にかかわらず、長いオプション名の候補から曖昧さを判定する部分が重複する。 |
+
+`Option.java` のメソッドを一つずつ同名のクラスに抜き出して別途走査すると、`getArgName`・`setArgName`・`hashCode` は `undersized chunk` になり、`equals` と引数なしの `getValue` は比較対象に残った。定型かどうかをメソッド名だけでは決めていない。
 
 #### Swift の実コーパス（Issue #408）
 
