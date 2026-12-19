@@ -18,6 +18,7 @@ use crate::syntax::swift_test_source::{SwiftImportsUnreadable, imports_swift_tes
 use crate::syntax::tree::Grammar;
 
 use crate::domain_declaration::{AmbiguousDomain, DomainDeclarations};
+use crate::lsp::workspace::java_project_directory_of;
 use crate::lsp::{ClientError, Reference, ReferencesOutcome, Session, SourceDocument};
 use crate::semantics::domain::{Domain, DomainCounts};
 use crate::similarity::Similarity;
@@ -85,6 +86,7 @@ impl std::error::Error for ReferenceSourceError {}
 #[derive(Debug, Default)]
 pub struct ReferenceSources {
     source_tree: SourceTree,
+    java_test_directories: HashMap<PathBuf, bool>,
     rust: HashMap<PathBuf, Result<RustTestScopes, ReferenceSourceError>>,
     swift: HashMap<PathBuf, Result<bool, ReferenceSourceError>>,
     swift_test_targets: SwiftTestTargetsByDirectory,
@@ -98,7 +100,7 @@ impl ReferenceSources {
         }
     }
 
-    /// テスト内の Rust・Swift の参照を除いたパス。重複は参照の件数として残す。
+    /// テスト内の参照を除いたパス。重複は参照の件数として残す。
     ///
     /// # Errors
     /// Rust・Swift の参照元を読めない・解析できない・（Rust で）位置を照合できないとき。
@@ -115,7 +117,7 @@ impl ReferenceSources {
         Ok(paths)
     }
 
-    /// Rust と Swift は確認できたテスト参照だけを除く。それ以外の言語はすべて数える。
+    /// 比較候補のテスト関数を含める設定にかかわらず、確認できたテスト参照を除く。
     ///
     /// # Errors
     /// 参照元ソースまたは参照位置を読み取れないとき。
@@ -123,8 +125,25 @@ impl ReferenceSources {
         match Grammar::of_path(reference.path()) {
             Some(Grammar::Rust) => self.is_in_rust_test_scope(reference),
             Some(Grammar::Swift) => self.is_swift_test_source(reference.path()),
-            Some(Grammar::TypeScript | Grammar::Tsx | Grammar::Java) | None => Ok(false),
+            Some(Grammar::Java) => Ok(self.is_java_test_source(reference.path())),
+            Some(Grammar::TypeScript | Grammar::Tsx) | None => Ok(false),
         }
+    }
+
+    /// 最寄りのプロジェクト直下の標準配置だけを除く。テスト用ヘルパーには注釈がなく、
+    /// パッケージ名だけでは同じパッケージの本番コードと区別できない。
+    fn is_java_test_source(&mut self, path: &Path) -> bool {
+        let Some(directory) = path.parent() else {
+            return false;
+        };
+        if let Some(&is_test) = self.java_test_directories.get(directory) {
+            return is_test;
+        }
+        let is_test = java_project_directory_of(directory)
+            .is_some_and(|root| directory.starts_with(root.join("src/test/java")));
+        self.java_test_directories
+            .insert(directory.to_path_buf(), is_test);
+        is_test
     }
 
     /// Swift の参照元ファイルがテストフレームワークを import するか、テストターゲットに属するか。
@@ -245,7 +264,7 @@ impl SwiftTestTargetsByDirectory {
 pub enum CallerDomainsOutcome {
     /// 参照元をドメインごとに数えられた。
     Counted(CallerDomains),
-    /// 参照元が返らない、または Rust・Swift のテスト内の参照しかなかった。
+    /// 参照元が返らない、またはテスト内の参照しかなかった。
     NoReferences,
     /// 参照元は返ったが、パスとして読めない URI が混じっていた。
     UnreadableReferences,
@@ -729,6 +748,83 @@ let package = Package(name: "Shop", targets: [
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn test_java_test_helper_alone_leaves_no_references() {
+        let references = answered(&["tests/fixtures/java-lsp/src/test/java/shop/Examples.java"]);
+        assert_eq!(
+            undeclared_outcome_of(references),
+            CallerDomainsOutcome::NoReferences
+        );
+    }
+
+    #[test]
+    fn test_java_callers_keep_production_counts_and_compare_domain_sets() {
+        let test = "tests/fixtures/java-lsp/src/test/java/shop/Examples.java";
+        let shop = "tests/fixtures/java-lsp/src/main/java/shop/Checkout.java";
+        let other = "tests/fixtures/java-lsp/src/main/java/orders/Submit.java";
+        let counted = |paths: &[&str]| {
+            let outcome = undeclared_outcome_of(answered(paths));
+            let CallerDomainsOutcome::Counted(callers) = outcome else {
+                panic!("本番の参照が残る: {outcome:?}");
+            };
+            callers
+        };
+        let left = counted(&[test, shop, other, shop]);
+        let right = counted(&[shop, test]);
+        assert_eq!(
+            left.references_per_domain(),
+            vec![(&directory_of(other), 1), (&directory_of(shop), 2)]
+        );
+        assert_eq!(
+            right.references_per_domain(),
+            vec![(&directory_of(shop), 1)]
+        );
+        assert_eq!(left.jaccard(&right), Similarity::from_shared_count(1, 2));
+    }
+
+    #[test]
+    fn test_java_callers_outside_the_standard_test_root_remain() {
+        for path in [
+            "tests/fixtures/java-lsp/src/test/javax/Caller.java",
+            "tests/fixtures/java-lsp/src/main/java/src/test/java/Caller.java",
+            "tests/fixtures/java-lsp/custom/CallerTest.java",
+            "tests/fixtures/java-maven/src/test/java/billing/DiscountTest.java",
+            "tests/fixtures/java-lsp/src/test/java/shop/Caller.ts",
+        ] {
+            assert_eq!(
+                undeclared_outcome_of(answered(&[path])),
+                CallerDomainsOutcome::Counted(undeclared_callers(path)),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_java_callers_use_the_nearest_project_even_inside_an_outer_test_root() {
+        use std::fs;
+
+        let root =
+            std::env::temp_dir().join(format!("dryguard-java-callers-{}", std::process::id()));
+        fs::create_dir(&root).expect("テスト用の根を作れる");
+        let inner = root.join("src/test/java/nested");
+        fs::create_dir_all(&inner).expect("内側のプロジェクトを作れる");
+        fs::write(root.join("pom.xml"), "").expect("外側の印を書ける");
+        fs::write(inner.join("build.gradle.kts"), "").expect("内側の印を書ける");
+        let production = inner.join("src/main/java/Caller.java");
+        let test = inner.join("src/test/java/Helper.java");
+        let outcome = undeclared_outcome_of(answered(&[
+            production.to_str().expect("本番パス"),
+            test.to_str().expect("テストパス"),
+        ]));
+        fs::remove_dir_all(&root).expect("テスト用の根を消せる");
+        assert_eq!(
+            outcome,
+            CallerDomainsOutcome::Counted(undeclared_callers(
+                production.to_str().expect("本番パス")
+            ))
+        );
     }
 
     #[test]

@@ -653,7 +653,7 @@ fn caller_domain_overlap_text_of(
             "サーバがプロジェクトの所属を答えられない"
         }
         CallerDomainOverlap::NoReferences => {
-            "数える参照元がない (Rust・Swift のテスト内の参照は除外)"
+            "数える参照元がない (Rust・Swift・Java のテスト内の参照は除外)"
         }
         CallerDomainOverlap::UnclassifiedReference(cause) => {
             return Some(format!("呼び出し元ドメインの重なりを測れない ({cause})"));

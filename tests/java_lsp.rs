@@ -7,7 +7,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use dryguard::classification::ConfiguredThresholds;
-use dryguard::classification::signal::TypeSignatureMatch;
+use dryguard::classification::signal::{CallerDomainOverlap, TypeSignatureMatch};
 use dryguard::codebase::source_of;
 use dryguard::domain_declaration::DomainDeclarations;
 use dryguard::line_number::LineNumber;
@@ -16,7 +16,8 @@ use dryguard::lsp::{
     CalleesOutcome, Client, HoverOutcome, ReferencesOutcome, ServerCommand, SourceDocument,
     WorkspaceRoot,
 };
-use dryguard::pipeline::{chunk_pair_of, measured_pair_of};
+use dryguard::pipeline::{MeasuredPair, chunk_pair_of, measured_pair_of};
+use dryguard::semantics::domain::Domain;
 use dryguard::source_position::SourcePosition;
 use dryguard::threshold::Threshold;
 
@@ -43,6 +44,7 @@ fn test_jdtls_answers_hover_references_and_callees() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/java-lsp");
     let path = fixture.join("src/main/java/shop/Total.java");
     let caller = fixture.join("src/main/java/shop/Checkout.java");
+    let helper = fixture.join("src/test/java/shop/Examples.java");
     // jdtls は根の pom.xml を Maven のプロジェクトとして取り込む（`pipeline` も印のディレクトリを根にする）
     let root = WorkspaceRoot::enclosing(&[path.clone(), fixture.join("pom.xml")])
         .expect("pom.xml を含む根");
@@ -96,6 +98,12 @@ fn test_jdtls_answers_hover_references_and_callees() {
                 .any(|reference| reference.path() == caller),
             "{name} の呼び出し元: {references:?}"
         );
+        assert!(
+            references
+                .iter()
+                .any(|reference| reference.path() == helper),
+            "{name} はテスト側からも参照される: {references:?}"
+        );
     }
     let queried = started.elapsed();
 
@@ -107,6 +115,16 @@ fn test_jdtls_answers_hover_references_and_callees() {
     let checkout = SourcePosition::from_preceding_text(
         LineNumber::new(6).expect("正の行番号"),
         "    public static int ",
+    );
+    let raw = session
+        .references(&caller_document, checkout)
+        .expect("checkout の参照を尋ねられる");
+    let ReferencesOutcome::Answered(references) = raw else {
+        panic!("テストからの参照が返る: {raw:?}");
+    };
+    assert_eq!(
+        references.iter().map(|r| r.path()).collect::<Vec<_>>(),
+        [helper.as_path()]
     );
     let callees = session
         .callees(&caller_document, checkout)
@@ -126,7 +144,7 @@ fn test_jdtls_answers_hover_references_and_callees() {
     // 終わった時点を 1 度だけ取る。呼ぶたびに取ると shutdown と total が別の時点を指す
     let total = started.elapsed();
     eprintln!(
-        "jdtls: handshake={handshake:?}, open+hover/references x2={:?}, open+callHierarchy={:?}, shutdown={:?}, total={total:?}",
+        "jdtls: handshake={handshake:?}, open+hover/references x2={:?}, open+references+callHierarchy={:?}, shutdown={:?}, total={total:?}",
         queried - handshake,
         called - queried,
         total - called,
@@ -172,6 +190,11 @@ fn type_signature_match_of(member_a: &str, member_b: &str) -> TypeSignatureMatch
 
 /// 2 つの位置のメンバーを `compare` の経路で比べた、型シグネチャのシグナル。
 fn type_signature_match_between(a: &Location, b: &Location) -> TypeSignatureMatch {
+    measured_members(a, b).signals().type_signature_match()
+}
+
+/// 本体の短いメンバーや引数の異なるペアも Stage 2 まで通す。
+fn measured_members(a: &Location, b: &Location) -> MeasuredPair {
     let Ok(pair) = chunk_pair_of(a, b) else {
         panic!("どちらもメンバーの中を指している");
     };
@@ -192,7 +215,45 @@ fn type_signature_match_between(a: &Location, b: &Location) -> TypeSignatureMatc
         panic!("実サーバには尋ねられる: {error}");
     }
 
-    measured.signals().type_signature_match()
+    measured
+}
+
+#[test]
+#[ignore = "jdtls が要る。CI では入れて --ignored で走らせる"]
+fn test_jdtls_excludes_test_helpers_from_both_caller_domains() {
+    let _turn = jdtls_turn();
+    let total = member_fixture("Total.java", "total");
+    let subtotal = member_fixture("Total.java", "subtotal");
+    let measured = measured_members(&total, &subtotal);
+    let signal = measured.signals().caller_domain_overlap();
+    let CallerDomainOverlap::Measured(callers) = signal else {
+        panic!("本番の呼び出し元を測れる: {signal:?}");
+    };
+    let checkout = member_fixture("Checkout.java", "checkout");
+    let domain =
+        Domain::of_path(checkout.path(), &DomainDeclarations::default()).expect("宣言なし");
+    assert_eq!(
+        callers.callers_a().references_per_domain(),
+        vec![(&domain, 1)]
+    );
+    assert_eq!(
+        callers.callers_b().references_per_domain(),
+        vec![(&domain, 1)]
+    );
+    assert_eq!(callers.overlap().value(), 1.0);
+}
+
+#[test]
+#[ignore = "jdtls が要る。CI では入れて --ignored で走らせる"]
+fn test_jdtls_reports_no_references_when_only_one_side_has_production_callers() {
+    let _turn = jdtls_turn();
+    let total = member_fixture("Total.java", "total");
+    let checkout = member_fixture("Checkout.java", "checkout");
+    let measured = measured_members(&total, &checkout);
+    assert_eq!(
+        measured.signals().caller_domain_overlap(),
+        &CallerDomainOverlap::NoReferences
+    );
 }
 
 #[test]

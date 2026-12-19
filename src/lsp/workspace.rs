@@ -229,12 +229,20 @@ fn common_ancestor_or_error_of(directories: &[PathBuf]) -> Result<PathBuf, Works
     })
 }
 
+/// jdtls の参照元が属するプロジェクト。候補のワークスペースと同じ印を使う。
+pub(crate) fn java_project_directory_of(directory: &Path) -> Option<&Path> {
+    nearest_marked_directory_of(directory, &super::JAVA_PROJECT_MARKERS)
+}
+
 /// `from` から上へ辿って、印を持つ最も近いディレクトリ。どこにも無ければ `None`。
 ///
 /// **最も近い 1 つで止める。** 上にもう 1 つ印があっても、近いほうがそのファイルの
 /// 属するプロジェクトを表す（`src/tsconfig.json` を持つ木の上に、リポジトリ全体の
 /// `tsconfig.json` があるような形）。
-fn nearest_marked_directory_of<'a>(from: &'a Path, markers: &[String]) -> Option<&'a Path> {
+fn nearest_marked_directory_of<'a>(
+    from: &'a Path,
+    markers: &[impl AsRef<Path>],
+) -> Option<&'a Path> {
     from.ancestors().find(|directory| {
         markers
             .iter()
