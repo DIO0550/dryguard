@@ -789,8 +789,6 @@ impl EnclosingReceiver {
             .find(|node| node.kind() == TYPE_DECLARATION_KIND)?;
         let mut reader = SwiftSpelling::new(&wrapped, resolve);
         let value = reader.receiver_type_of(declaration)?;
-        // レシーバ自身の名前や型引数は、この束縛の外で読む。
-        reader.receiver_parameters = reader.receiver_parameters_of(declaration)?;
         let constraints = reader.receiver_constraints_of(declaration)?;
         Some(Self {
             parameters: reader.receiver_parameters,
@@ -1501,6 +1499,8 @@ pub(crate) fn enclosing_type_references_of(function: Node<'_>, source: &str) -> 
 #[derive(Clone, Copy)]
 enum TypePosition {
     Ordinary,
+    /// 囲む宣言の名前そのもの。型引数やメタタイプの基底からは束縛を引き継がない。
+    Receiver,
     /// 直後の `.Type` / `.Protocol` に渡す基底。透過的な括弧を挟んでも保持する。
     MetatypeBase,
 }
@@ -1771,6 +1771,7 @@ impl<'source> SwiftSpelling<'source> {
                 .collect(),
             None,
             numbered_before,
+            TypePosition::Ordinary,
         )?;
         push_split_constraint(constraints, left, relation, right);
         Some(())
@@ -1785,27 +1786,12 @@ impl<'source> SwiftSpelling<'source> {
         if name.kind() == TYPE_IDENTIFIER_KIND {
             let path = vec![(self.text(name)?.to_owned(), Vec::new())];
             let numbered_before = self.numbered.len();
-            return self.path_type_of(path, Some(name), numbered_before);
+            return self.path_type_of(path, Some(name), numbered_before, TypePosition::Ordinary);
+        }
+        if name.kind() == "user_type" {
+            return self.type_in(name, TypePosition::Receiver);
         }
         self.type_of(name)
-    }
-
-    /// 型引数の無いパスを宣言まで辿れたときだけ、型変数を引き継ぐ。
-    /// `extension Box<Int>` のような特殊化では、変数をそのまま使うと具体型と食い違う。
-    fn receiver_parameters_of(&self, declaration: Node<'_>) -> Option<Vec<String>> {
-        let name = declaration.child_by_field_name("name")?;
-        if name.kind() != "user_type" || !children_of_kind(name, TYPE_ARGUMENTS_KIND).is_empty() {
-            return Some(Vec::new());
-        }
-        let path = children_of_kind(name, TYPE_IDENTIFIER_KIND)
-            .into_iter()
-            .map(|part| self.text(part))
-            .collect::<Option<Vec<_>>>()?
-            .join(".");
-        match (self.resolve)(&path) {
-            Some(SwiftTypeResolution::Declared { declaration, .. }) => Some(declaration.parameters),
-            None | Some(SwiftTypeResolution::Opened(_)) => Some(Vec::new()),
-        }
     }
 
     /// 囲む宣言の `where` 節の述語。読めない述語があれば `None`。
@@ -1870,7 +1856,7 @@ impl<'source> SwiftSpelling<'source> {
 
     fn type_in(&mut self, node: Node<'_>, position: TypePosition) -> Option<SwiftType> {
         self.with_type_layers(1, |reader| match node.kind() {
-            "user_type" => reader.user_type_of(node),
+            "user_type" => reader.user_type_of(node, position),
             "metatype" | "bracket_qualified_type" => reader.metatype_of(node),
             "optional_type" => {
                 let wrapped = only_type_child_of(node)?;
@@ -1933,7 +1919,7 @@ impl<'source> SwiftSpelling<'source> {
         })
     }
 
-    fn user_type_of(&mut self, node: Node<'_>) -> Option<SwiftType> {
+    fn user_type_of(&mut self, node: Node<'_>, mut position: TypePosition) -> Option<SwiftType> {
         // 型引数を読むと番号が振られる。当てはめた後に振り直すので、読む前の数を覚える
         let numbered_before = self.numbered.len();
         let mut path = Vec::new();
@@ -1951,7 +1937,10 @@ impl<'source> SwiftSpelling<'source> {
                     // 単独の `Type` やバッククォート付きの名前はそのまま型名になる。
                     let suffix = MetatypeSuffix::from_spelling(name).filter(|_| !path.is_empty());
                     match suffix {
-                        Some(suffix) => suffixes.push(suffix),
+                        Some(suffix) => {
+                            position = TypePosition::MetatypeBase;
+                            suffixes.push(suffix);
+                        }
                         None if suffixes.is_empty() => {
                             path.push((name.to_owned(), None));
                             last_identifier = Some(child);
@@ -1960,6 +1949,8 @@ impl<'source> SwiftSpelling<'source> {
                     }
                 }
                 TYPE_ARGUMENTS_KIND if suffixes.is_empty() => {
+                    // 特殊化した拡張では、宣言の型変数をそのまま使うと具体型と食い違う。
+                    position = TypePosition::Ordinary;
                     path.last_mut()?.1 = Some(child);
                 }
                 _ => return None,
@@ -1979,7 +1970,7 @@ impl<'source> SwiftSpelling<'source> {
                     Some((name, types))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let base = reader.path_type_of(path, last_identifier, numbered_before)?;
+            let base = reader.path_type_of(path, last_identifier, numbered_before, position)?;
             Some(
                 suffixes
                     .into_iter()
@@ -2015,11 +2006,13 @@ impl<'source> SwiftSpelling<'source> {
     ///
     /// `position_node` は型名を尋ねる位置（パスの末尾の識別子）。ソースを読むときに残す。
     /// `numbered_before` はパスの型引数を読む前に振ってあった型変数の番号の数。
+    /// `position` がレシーバなら、同じ解決結果から宣言の型変数を引き継ぐ。
     fn path_type_of(
         &mut self,
         path: Vec<(String, Vec<SwiftType>)>,
         position_node: Option<Node<'_>>,
         numbered_before: usize,
+        position: TypePosition,
     ) -> Option<SwiftType> {
         let ((head, head_arguments), rest) = path.split_first()?;
         if head == SELF_TYPE {
@@ -2066,6 +2059,9 @@ impl<'source> SwiftSpelling<'source> {
                 standard,
                 declaration,
             }) => {
+                if matches!(position, TypePosition::Receiver) {
+                    self.receiver_parameters = declaration.parameters;
+                }
                 let mut path = path;
                 let qualifier = qualifier_of(&path, standard, declaration.scope);
                 if qualifier == SwiftQualifier::Module {
@@ -3609,7 +3605,9 @@ mod tests {
     #[test]
     fn test_receiver_where_clause_uses_the_receivers_bindings_before_method_shadowing() {
         let read = |header| pair_member(header, "func f<Key>(_ x: Key)");
-        let constrained = read("Pair where Value.Element == Key");
+        let header = "Pair where Value.Element == Key";
+        let constrained = read(header);
+        assert_eq!(constrained, pair_member(header, "func f<T>(_ x: T)"));
         assert_eq!(constrained.type_names(), &BTreeSet::from(["Pair".into()]));
         assert_ne!(constrained, read("Pair where Value.Element == Value"));
         assert_ne!(constrained, read("Pair"));
@@ -3622,6 +3620,15 @@ mod tests {
         assert_eq!(
             read("Pair<String, String>").type_names(),
             &BTreeSet::from(["Pair".into(), "Value".into(), "String".into()])
+        );
+    }
+
+    #[test]
+    fn test_receiver_does_not_inherit_parameters_from_a_metatype_base() {
+        let member = pair_member("Pair.Type", "func f() -> Value");
+        assert_eq!(
+            member.type_names(),
+            &BTreeSet::from(["Pair".into(), "Value".into()])
         );
     }
 
