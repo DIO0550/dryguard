@@ -1,0 +1,204 @@
+name: Java corpus measurement
+on:
+  push:
+    branches: [measure/396-java-corpus]
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+          ref: a3ede603f1fbe8fb03ed12073413855001a506a3
+      - name: Build dryguard
+        run: |
+          git rev-parse HEAD
+          rustc -V
+          cargo build --release --locked
+      - name: jdtls
+        run: |
+          test -n "$JAVA_HOME_25_X64"
+          echo "JAVA_HOME=$JAVA_HOME_25_X64" >> "$GITHUB_ENV"
+          "$JAVA_HOME_25_X64/bin/java" -version
+          python3 --version
+          # 版と配布物の中身を固定する（rust-analyzer と同じ形）。
+          curl --fail --location --silent --show-error --retry 3 \
+            --output "$RUNNER_TEMP/jdtls.tar.gz" \
+            https://download.eclipse.org/jdtls/milestones/1.63.0/jdt-language-server-1.63.0-202610191322.tar.gz
+          echo "b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4  $RUNNER_TEMP/jdtls.tar.gz" | sha256sum --check
+          # チェックアウトの外に置く。リポジトリの下に置くと、ソースを走査するテストの対象に入りうる
+          jdtls_home="$RUNNER_TEMP/jdtls"
+          mkdir "$jdtls_home"
+          tar --extract --gzip --file "$RUNNER_TEMP/jdtls.tar.gz" --directory "$jdtls_home"
+          test -x "$jdtls_home/bin/jdtls"
+          echo "$jdtls_home/bin" >> "$GITHUB_PATH"
+
+      - name: Observe Java scan and compare production pairs
+        run: |
+          export DRYGUARD="$PWD/target/release/dryguard"
+          cd "$RUNNER_TEMP"
+          git init -q corpus
+          git -C corpus fetch --depth=1 https://github.com/apache/commons-cli.git 0d29a55998aa52be8832497527e266630f97c371
+          git -C corpus checkout -q --detach FETCH_HEAD
+          git -C corpus rev-parse HEAD
+          git -C corpus ls-files '*.java' 'pom.xml' '*/pom.xml'
+          export REAL_JDTLS="$(command -v jdtls)"
+          mkdir relay
+          export PATH="$PWD/relay:$PATH"
+          cat > relay/jdtls <<'RELAY'
+          #!/usr/bin/env python3
+          """Relay complete LSP frames. Only timestamps, methods and IDs go into the timing log."""
+          import json, os, subprocess, sys, threading, time
+          server = subprocess.Popen([os.environ['REAL_JDTLS'], *sys.argv[1:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+          lock = threading.Lock()
+          log = open(os.environ['TRACE'], 'w', buffering=1)
+          def relay(src, dest, direction):
+              while True:
+                  header = src.readline()
+                  if not header:
+                      dest.close()
+                      return
+                  raw = b''
+                  size = None
+                  while header.strip():
+                      raw += header
+                      if header.lower().startswith(b'content-length:'):
+                          size = int(header.split(b':')[1])
+                      header = src.readline()
+                  body = src.read(size)
+                  frame = json.loads(body)
+                  with lock:
+                      log.write(json.dumps([time.monotonic_ns(),direction,frame.get('method'),frame.get('id'),'error' in frame])+'\n')
+                  dest.write(raw + header + body)
+                  dest.flush()
+                  if direction=="out" and frame.get("method")=="exit":
+                      dest.close()
+                      return
+          thread = threading.Thread(target=relay,args=(server.stdout,sys.stdout.buffer,'in'),daemon=True)
+          thread.start()
+          relay(sys.stdin.buffer,server.stdin,'out')
+          thread.join()
+          sys.exit(server.wait())
+          RELAY
+          chmod +x relay/jdtls
+          python3 -u - <<'MEASURE'
+          import collections, json, os, subprocess, time
+          from pathlib import Path
+          def timing(trace):
+              pending = {}
+              longest = (0,'')
+              replies = collections.Counter()
+              errors = collections.Counter()
+              for line in trace.read_text().splitlines():
+                  t,d,m,i,e = json.loads(line)
+                  if d=='out':
+                      if m is None or i is None:
+                          continue
+                      if m=='initialize':
+                          start=t
+                      if not pending:
+                          last=t
+                      pending[i]=m
+                      continue
+                  if pending and 'shutdown' not in pending.values():
+                      longest=max(longest,((t-last)/1e9,str(list(pending.values()))))
+                      last=t
+                  if m is None and i in pending:
+                      method=pending.pop(i)
+                      replies[method]+=1
+                      if e:
+                          errors[method]+=1
+                      if method=='initialize':
+                          ready=t
+                      if method!='shutdown':
+                          end=t
+                      finish=t
+              assert not pending and replies['initialize']==1 and replies['shutdown']==1
+              print('CLOCK',dict(init=(ready-start)/1e9,analysis=(end-start)/1e9,shutdown=(finish-start)/1e9,max_silence=longest,replies=dict(replies),errors=dict(errors)))
+          def key(pair):
+              return tuple((p['file'].split('/src/')[-1],p['line']) for p in [pair['location_a'],pair['location_b']])
+          def reason(pair,s):
+              r,=[r for r in pair['reasons'] if r['signal']==s]
+              return r['value']
+          def run(tag):
+              trace=Path(tag+'.trace').resolve()
+              os.environ['TRACE']=str(trace)
+              start=time.monotonic()
+              with open(tag+'.json','w') as out:
+                  subprocess.run([os.environ['DRYGUARD'],'scan','corpus','--lang','java','--explain','--format','json'],check=True,stdout=out,timeout=600)
+              print('SCAN',tag, time.monotonic()-start)
+              data=json.load(open(tag+'.json'))
+              ps=data['candidate_pairs']
+              print('TOTAL',data['walked'],len(ps),len(data['skipped_files']),len(data['unchunkable']),collections.Counter(p['verdict'] for p in ps))
+              for s in ['type-signature-match','caller-domain-overlap','callee-domain-overlap']:
+                  vs=[reason(p,s) for p in ps]
+                  print('VALUES',s,collections.Counter((v['status'],v.get('reason'),v.get('unifiable')) for v in vs))
+              if trace.exists():
+                  timing(trace)
+              index={key(p):p for p in ps}
+              assert len(index)==len(ps)
+              return index
+          def compact(k,p):
+              return [*[Path(f).name+':'+str(l) for f,l in k],p['verdict'],{r['signal']:r['value'] for r in p['reasons']}]
+          def measure():
+              full=run('full')
+              print('TEST_SIDES',collections.Counter(sum(f.startswith('test/') for f,l in k) for k in full))
+              delegations={148,243,254,292,303,313,342,355,388,416,437}
+              short=[p for k,p in full.items() if all(f.endswith('/CommandLine.java') and l in delegations for f,l in k)]
+              print('DELEGATES',len(short),collections.Counter(p['verdict'] for p in short))
+              for k,p in full.items():
+                  print('PAIR',json.dumps(compact(k,p),separators=(',',':')))
+              Path('corpus/src/test').rename('test-sources')
+              try:
+                  prod=run('prod')
+              finally:
+                  Path('test-sources').rename('corpus/src/test')
+              main={k for k in full if all(f.startswith('main/') for f,l in k)}
+              print('MAIN',len(main),len(main-prod.keys()),len(prod.keys()-main))
+              caller='caller-domain-overlap'
+              changes=collections.Counter()
+              def domains(v,side):
+                  return {item['domain'] for item in v.get('callers_'+side,[])}
+              def test(d):
+                  return 'src/test/' in d
+              def lean(p):
+                  return next(r['lean'] for r in p['reasons'] if r['signal']==caller)
+
+              for k in sorted(main & prod.keys()):
+                  a,b=full[k],prod[k]
+                  va,vb=reason(a,caller),reason(b,caller)
+                  other=[r['signal'] for r in a['reasons'] if r['signal']!=caller and r['value']!=reason(b,r['signal'])]
+                  if va.get('status')=='measured':
+                      da,db=domains(va,'a'),domains(va,'b')
+                      if any(test(d) for d in da|db):
+                          changes['contains test']+=1
+                          da={d for d in da if not test(d)}
+                          db={d for d in db if not test(d)}
+                          expected=len(da&db)/len(da|db) if da and db else None
+                          if expected is None:
+                              changes['no references after filter']+=1
+                          if expected!=vb.get('overlap') or (expected is None and vb.get('reason')!='no-references'):
+                              changes['control mismatch']+=1
+                  if lean(a)!=lean(b):
+                      changes['lean']+=1
+                  if va!=vb:
+                      changes['caller details']+=1
+                  if va.get('overlap')!=vb.get('overlap'):
+                      changes['overlap or availability']+=1
+                  if va.get('overlap') is not None and vb.get('overlap') is not None and va['overlap']!=vb['overlap']:
+                      changes['both measured, different']+=1
+                  if a['verdict']!=b['verdict']:
+                      changes['verdict']+=1
+                  if va!=vb or a['verdict']!=b['verdict']:
+                      print('DELTA',k,va,vb,a['verdict'],b['verdict'],lean(a),lean(b),other)
+              print('CHANGES',changes)
+              if os.environ.get('REAL_JDTLS'):
+                  assert len(main)==len(prod)>0 and main==prod.keys()
+                  assert all(any(reason(p,'type-signature-match')['status']=='measured' for p in index.values()) for index in (full,prod))
+                  assert all(Path(t+'.trace').exists() for t in ['full','prod'])
+          if __name__=='__main__':
+              measure()
+          MEASURE
