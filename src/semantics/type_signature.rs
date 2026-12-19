@@ -4519,6 +4519,48 @@ mod tests {
         ])
     }
 
+    fn selection_member(text: &str) -> TypeSignatureOutcome {
+        use crate::lsp::DeclarationSite;
+        use crate::test_support::{line, repository_path};
+
+        let path = repository_path("tests/fixtures/swift-lsp/Sources/Shop/Selection.swift");
+        let position = SourcePosition::from_preceding_text(line(1), "struct ");
+        let site = DeclarationSite::new(&path, position).expect("型の宣言位置");
+        let traced = swift_traced(vec![TypeDeclaration::new("Selection".to_owned(), site)]);
+        swift_normalized_outcome_of(
+            &signature_text(text),
+            &traced,
+            Some(&SwiftEnclosingType::new("Selection")),
+        )
+    }
+
+    #[test]
+    fn test_swift_initializer_where_clause_binds_the_receivers_parameter() {
+        assert_eq!(
+            selection_member("init<T>() where Unknown == [T]"),
+            TypeSignatureOutcome::UntracedTypeName {
+                reason: UntracedReason::NoTracedRecord
+            }
+        );
+        let actual = selection_member("init<T>() where Value == [T]");
+        assert!(
+            matches!(actual, TypeSignatureOutcome::Normalized(_)),
+            "{actual:?}"
+        );
+    }
+
+    #[test]
+    fn test_swift_unsupported_generic_member_is_not_reported_as_an_alias_failure() {
+        assert!(matches!(
+            selection_member("func f() -> Value.Element"),
+            TypeSignatureOutcome::Normalized(_)
+        ));
+        assert_eq!(
+            selection_member("func f<T>() -> Value.Inner<T>"),
+            TypeSignatureOutcome::UnreadableSignature
+        );
+    }
+
     #[test]
     fn test_swift_untraced_right_side_of_a_receiver_constraint_is_untraced() {
         // 右辺の `Money` はどのファイルの `Money` か綴りでは言えないので、辿った記録が要る

@@ -39,8 +39,9 @@ use crate::syntax::rust_callable::{
     primitive_spelling_of,
 };
 use crate::syntax::swift_callable::{
-    STANDARD_SUGAR_NAMES, SwiftAliasSource, SwiftDeclarationScope, SwiftOpenedType,
-    SwiftTypeFailure, SwiftTypeResolution, declaration_scopes_of, generated_declaration_scope,
+    STANDARD_SUGAR_NAMES, SwiftAliasSource, SwiftDeclarationHeader, SwiftDeclarationScope,
+    SwiftOpenedType, SwiftTypeFailure, SwiftTypeResolution, generated_declaration_scope,
+    type_declarations_of,
 };
 use crate::syntax::tree::Grammar;
 use crate::syntax::type_reference::TypeReference;
@@ -527,7 +528,7 @@ pub struct SwiftDeclarationCache {
     opened: Vec<(DeclarationSite, SwiftOpenedType, usize)>,
     named_sites: HashMap<SwiftUseSite, SwiftNamedSite>,
     /// 確認できた宣言の位置をファイルごとに持つ。読めないファイルや壊れた木も再解析しない。
-    declaration_scopes: HashMap<PathBuf, HashMap<SourcePosition, SwiftDeclarationScope>>,
+    type_declarations: HashMap<PathBuf, HashMap<SourcePosition, SwiftDeclarationHeader>>,
 }
 
 /// 型名の使用位置。ドキュメントのパスと、型名の位置と、その綴り。
@@ -736,45 +737,46 @@ impl SwiftDeclarationCache {
                 )
             }
         };
-        let scope = match generated {
+        let declaration = match generated {
             Some(interface) => interface
                 .line_of(position)
                 .map(|line| generated_declaration_scope(line, position.character()))
-                .unwrap_or(SwiftDeclarationScope::Unknown),
-            None if standard || at_start => SwiftDeclarationScope::Unknown,
-            None => self.source_declaration_scope(path, position),
+                .unwrap_or(SwiftDeclarationScope::Unknown)
+                .into(),
+            None if standard || at_start => SwiftDeclarationScope::Unknown.into(),
+            None => self.source_declaration(path, position),
         };
         SwiftTypeResolution::Declared {
             identity,
             standard,
-            scope,
+            declaration,
         }
     }
 
     /// 生成インタフェース以外の `.swiftinterface` には字下げの規則を適用できない。
-    fn source_declaration_scope(
+    fn source_declaration(
         &mut self,
         path: &Path,
         position: SourcePosition,
-    ) -> SwiftDeclarationScope {
+    ) -> SwiftDeclarationHeader {
         if path
             .extension()
             .is_some_and(|extension| extension == SWIFT_INTERFACE_EXTENSION)
         {
-            return SwiftDeclarationScope::Unknown;
+            return SwiftDeclarationScope::Unknown.into();
         }
-        if !self.declaration_scopes.contains_key(path) {
-            let scopes = self
+        if !self.type_declarations.contains_key(path) {
+            let declarations = self
                 .source_of(path)
-                .map(|source| declaration_scopes_of(&source))
+                .map(|source| type_declarations_of(&source))
                 .unwrap_or_default();
-            self.declaration_scopes.insert(path.to_owned(), scopes);
+            self.type_declarations.insert(path.to_owned(), declarations);
         }
-        self.declaration_scopes
+        self.type_declarations
             .get(path)
-            .and_then(|scopes| scopes.get(&position))
-            .copied()
-            .unwrap_or(SwiftDeclarationScope::Unknown)
+            .and_then(|declarations| declarations.get(&position))
+            .cloned()
+            .unwrap_or_else(|| SwiftDeclarationScope::Unknown.into())
     }
 }
 
@@ -2763,10 +2765,11 @@ done
         cache: &mut SwiftDeclarationCache,
         site: &DeclarationSite,
     ) -> SwiftDeclarationScope {
-        let SwiftTypeResolution::Declared { scope, .. } = cache.declared_resolution_of(site) else {
+        let SwiftTypeResolution::Declared { declaration, .. } = cache.declared_resolution_of(site)
+        else {
             panic!("宣言の場所は Declared になる");
         };
-        scope
+        declaration.scope
     }
 
     const NESTING_SOURCE: &str =

@@ -144,15 +144,18 @@ fn test_sourcekit_lsp_references_from_swift_test_target_helpers_are_not_counted(
 
 /// `tests/fixtures/swift-lsp` の指定ファイルで、`function` を宣言している行の位置。
 fn signature_fixture(file: &str, function: &str) -> Location {
+    declaration_fixture(file, &format!("func {function}("))
+}
+
+fn declaration_fixture(file: &str, declaration: &str) -> Location {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/swift-lsp/Sources/Shop")
         .join(file);
     let Ok(source) = source_of(&path) else {
         panic!("フィクスチャを読める: {}", path.display());
     };
-    let declaration = format!("func {function}(");
-    let Some(line) = source.lines().position(|line| line.contains(&declaration)) else {
-        panic!("フィクスチャにその関数がある: {function}");
+    let Some(line) = source.lines().position(|line| line.contains(declaration)) else {
+        panic!("フィクスチャにその宣言がある: {declaration}");
     };
 
     let text = format!("{}:{}", path.display(), line + 1);
@@ -233,6 +236,18 @@ fn test_sourcekit_lsp_optional_sugar_and_named_optional_are_unifiable() {
     assert_eq!(
         type_signature_match_of("unwrapped", "defaulted"),
         TypeSignatureMatch::Unifiable
+    );
+}
+
+#[test]
+#[ignore = "sourcekit-lsp が要る。CI では入れて --ignored で走らせる"]
+fn test_sourcekit_lsp_extension_initializers_compare_the_receivers_constraints_across_files() {
+    // Value の宣言は Selection.swift にあり、拡張側では where の左辺だけに現れる。
+    let array = declaration_fixture("Selection+Init.swift", "init<T>(items:");
+    let optional = declaration_fixture("Selection+Init.swift", "init<U>(items:");
+    assert_eq!(
+        measured_type_signature_match_of(&array, &optional),
+        TypeSignatureMatch::NotUnifiable
     );
 }
 

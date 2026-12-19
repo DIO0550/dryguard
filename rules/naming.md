@@ -62,7 +62,7 @@ if structurally_similar && domains_differ { ... }
 | `array length` | Rust の配列型の要素数。宣言側で評価した整数で比較し、定数名や未評価の式の綴りは比較に使わない |
 | `array length correspondence` | ソースと hover の配列長の出現番号を持つ型構造が一致した組。出現の個数だけでは対応したと扱わない |
 | `generic alias` | 型パラメータ（Rust では既定値も）と右辺を持ち、使用側の型引数を当てはめて展開する型エイリアス。Rust は `RustGenericAlias`、Swift はジェネリックな `typealias`（`SwiftOpenedType` が右辺を型パラメータの宣言の順の番号で持つ）。Swift は境界を使用側の要求として推論し、hover の綴りに出るかは未実測なので、境界を持つ宣言に型変数を当てる形は開かない |
-| `enclosing type` | Swift のメンバー（メソッド・`init` / `deinit`）を直接囲む型（`extension` を含む）の、**型と `where` 節のソースの綴り**（`Wallet` / `Array<Int>` / `[Int]` / `Array where Element == Int`）。hover の綴りに出ないレシーバと `init` の値の型・レシーバの制約を足すのに使う（`Chunk::swift_enclosing_type`）。関数の本体の中の関数は持たない。**名前だけで持たない** — hover は extension の `where` を綴らず（sourcekit-lsp 6.4.2 で実測）、名前だけではレシーバが `Array<Int>` なのか `Array<Double>` なのかを言えない。`where` の述語は**関数自身の `trait bound` と別の集合**に入れ、左辺はレシーバからの相対の綴りで持つ（辿らない。レシーバを宣言まで辿ってあるので、同じ宣言なら同じ綴りは同じ型変数を指す。`Self.Element` と `Element` は重ねない）。右辺に書いたレシーバの型変数（`where Value == Key` の `Key`）は、hover に出る `-> Element` と同じく型名として辿る。`Array<Int>` と `where Element == Int` は重ねない（型変数が何番目の型引数かは宣言を読まないと言えない。偽陰性側）。型の宣言の型変数（`struct Box<T>` の `<T>`）は持たない。**Java の直接囲む型は名前と、メンバーが `static` か**を持つ（`Chunk::java_enclosing_type`）。jdtls の hover は `static` を綴らないので、インスタンスメソッドのレシーバとコンストラクタの値の型をここから足す（`syntax::java_callable`）。匿名クラス・enum 定数の本体のメンバーは持たない |
+| `enclosing type` | Swift のメンバー（メソッド・`init` / `deinit`）を直接囲む型（`extension` を含む）の、**型と `where` 節のソースの綴り**（`Wallet` / `Array<Int>` / `[Int]` / `Array where Element == Int`）。hover の綴りに出ないレシーバと `init` の値の型・レシーバの制約を足すのに使う（`Chunk::swift_enclosing_type`）。関数の本体の中の関数は持たない。**名前だけで持たない** — hover は extension の `where` を綴らず（sourcekit-lsp 6.4.2 で実測）、名前だけではレシーバが `Array<Int>` なのか `Array<Double>` なのかを言えない。`where` の述語は**関数自身の `trait bound` と別の集合**に入れ、左辺はレシーバからの相対の綴りで持つ（辿らない。レシーバを宣言まで辿ってあるので、同じ宣言なら同じ綴りは同じ型変数を指す。`Self.Element` と `Element` は重ねない）。右辺とメンバーの hover では、レシーバの宣言から確認できた型変数を宣言順で区別する。関数自身が同名の型変数を束縛した場合、関数内ではそちらを優先する。`Array<Int>` と `where Element == Int` は重ねない（特殊化を制約へ変換しない。偽陰性側）。型変数はチャンクに持たせず、型引数のないレシーバの definition から補う（別ファイルの拡張も同じ）。**Java の直接囲む型は名前と、メンバーが `static` か**を持つ（`Chunk::java_enclosing_type`）。jdtls の hover は `static` を綴らないので、インスタンスメソッドのレシーバとコンストラクタの値の型をここから足す（`syntax::java_callable`）。匿名クラス・enum 定数の本体のメンバーは持たない |
 | `impl header` | Rust メソッドが直接所属する impl の本体より前のソース。対象型・型変数・境界・実装トレイトを、そのスコープのまま運ぶ |
 | `accessor` | プロパティのように読み書きされるメンバーを実装する関数（`get` / `set`）。**チャンクとしては関数**だが、`hover` が返すのは**メンバーとしての型** |
 | `test function` | Rust のテスト属性（パス末尾が `test`）付き関数、Java の宣言直下の `modifiers` にある注釈の名前（修飾付きも綴り全体）が `Test` で終わるメソッド（`@Test` / `@ParameterizedTest` / `@org.junit.Test`。`@TestFactory` は当たらず、`@BeforeTest` は当たる。型パラメータの後ろの注釈は見ない）、TypeScript / TSX の `describe` / `it` / `test`（`.only` / `.skip` を含む）の第2引数に直接書いたアロー関数・関数式、または Swift の `@Test`（Swift Testing。`@Testing.Test` も末尾で見る）付きの関数と、`XCTestCase`（末尾で見る）を直接継承したクラスまたはその `extension` に直接書いた引数を取らない `func test…`（XCTest）。callback 側の透過ラッパーは辿るが、spread で位置が確定しない形・別名・namespace・未知の修飾は残す。TS は呼び出し名のヒューリスティックで、同名の業務 API も対象。Swift の拡張先は非修飾の名前で、最上位の型宣言と照合する。別ファイルの場合は、走査範囲内の最寄りの SwiftPM マニフェスト（バージョン別も含む）の初期 `targets:` 配列の静的な配置で、両ファイルが同じ単一のテストターゲットに属すると確認できるときだけ照合する。`private` / `fileprivate` のクラスは宣言と同じファイル内でのみ照合する。所属不明の別ファイル・宣言が無い・同名の宣言が複数・間接継承・修飾付きの拡張先は残す。ビルド構成は評価しない。**`scan` / `check` は既定でチャンクにしない**（`--include-tests` で入れる）。ファイル名や囲むテストでは判定せず（XCTest の継承の確かめは印の一部で、囲むテストによる判定ではない）、印の付かないヘルパー・内部の関数は残す |
@@ -146,7 +146,7 @@ if structurally_similar && domains_differ { ... }
 | `trait bound` | 型（多くは関数が束縛した型変数）に課された、満たすべきトレイト 1 つ。**左辺の型と境界 1 つの組**で持ち、inline と `where` の書き分け・`+` の並び・同じ左辺への述語の分け方を落としてある（`syntax::rust_callable`）。Swift の境界（プロトコルへの準拠と `==`）も同じ形で持ち、`P & Q` は 2 つの組に割る（`syntax::swift_callable`）。Java の型変数の境界（`<T extends A & B>`）も同じ形で持ち、`&` の並びを落とす（`syntax::java_callable`） |
 | `spelled type` | `type structure` のうち、**分解せず綴りのまま持つ**もの。比較も綴りで行う |
 | `chunk type` | チャンクが外から使われる形。呼べる型（`callable`）・読める型（getter）・書ける型（setter）のどれか |
-| `type signature` | `chunk type` から引数名を落とし、型変数を出現順に付け替えた形。**正規化後**。Java のメソッド自身の型変数は宣言の順に付け替える（明示した型引数 `X.<A, B>f()` は宣言の順に当たる。`syntax::java_callable`） |
+| `type signature` | `chunk type` から引数名を落とし、型変数を出現順に付け替えた形。**正規化後**。Swift のレシーバの型変数は関数自身の型変数と区別し、宣言の順を保つ。Java のメソッド自身の型変数は宣言の順に付け替える（明示した型引数 `X.<A, B>f()` は宣言の順に当たる。`syntax::java_callable`） |
 | `overload declaration` | 本体を持たない同名のシグネチャの宣言。実装と同じスコープに並ぶ |
 | `overload count` | hover が綴りの末尾に付ける、**綴られていない**オーバーロードの本数の要約（`(+1 overload)`） |
 | `overload set` | 1 つの名前が持つ `type signature` の並び。オーバーロードされていなければ 1 本（アクセサは常に 1 本）。**比較はこれで行う** |
@@ -450,7 +450,8 @@ setter がまとめて「注釈が無い」側へ落ちる**（コンストラ�
 **ジェネリック関数がまとめて測れない側へ落ちる**（`rules/architecture.md`
 「どこまでを「取れなかった」に数えるか」）。ただし**外側のスコープが束縛した型変数は数える** —
 そのシグネチャからは辿れないので、落とすと別のファイルの同じ綴りと重なる。
-Rust の直接囲む impl は例外で、ヘッダーごと運び、メソッド自身と別の名前空間で束縛を残す。
+例外は Rust の直接囲む impl のヘッダーと、Swift のレシーバの宣言位置で確認した型変数。
+いずれもメソッド自身と別の名前空間で束縛を残す。
 
 **`module separation` を `module distance` と呼ばない。** 宣言で比べたときは段数が無い。
 1 語で呼ぶと、宣言した 2 つのドメインの間に「何段」があるように読め、`--explain` が
