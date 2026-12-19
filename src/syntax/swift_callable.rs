@@ -55,7 +55,7 @@ const DEFAULT_VALUE_FIELD: &str = "default_value";
 /// 戻り値の型。
 const RETURN_TYPE_FIELD: &str = "return_type";
 
-/// 関数自身が束縛した型変数のリストと、その 1 つ。
+/// 宣言が束縛した型変数のリストと、その 1 つ。
 const TYPE_PARAMETERS_KIND: &str = "type_parameters";
 const TYPE_PARAMETER_KIND: &str = "type_parameter";
 
@@ -186,6 +186,22 @@ pub(crate) enum SwiftDeclarationScope {
     Unknown,
 }
 
+/// 型名の宣言位置で確認できたスコープと、その宣言自身が束縛した型変数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SwiftDeclarationHeader {
+    pub(crate) scope: SwiftDeclarationScope,
+    parameters: Vec<String>,
+}
+
+impl From<SwiftDeclarationScope> for SwiftDeclarationHeader {
+    fn from(scope: SwiftDeclarationScope) -> Self {
+        Self {
+            scope,
+            parameters: Vec::new(),
+        }
+    }
+}
+
 /// 宣言を辿った型名を比較できる形に直せなかったわけ。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SwiftTypeFailure {
@@ -206,12 +222,12 @@ pub(crate) enum SwiftTypeFailure {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SwiftTypeResolution {
     /// 宣言まで辿れた型。`identity` は宣言の場所から作った綴り、`standard` はその宣言が
-    /// 標準ライブラリにあるか（省略形と重ねてよいか）、`scope` はその宣言がファイルの
-    /// 直下にあるか（パスで書いた型名の前の区切りがモジュールに限られるか）。
+    /// 標準ライブラリにあるか（省略形と重ねてよいか）、`declaration.scope` はその宣言がファイルの
+    /// 直下にあるかを表す。レシーバの宣言なら、その型変数もメンバーの綴りを読むのに使う。
     Declared {
         identity: String,
         standard: bool,
-        scope: SwiftDeclarationScope,
+        declaration: SwiftDeclarationHeader,
     },
     /// `typealias` を開いた右辺。ジェネリックな宣言なら、使用側の型引数を当てはめる前の形。
     Opened(SwiftOpenedType),
@@ -309,19 +325,8 @@ impl SwiftAliasSource {
             return None;
         }
         let value = alias_value_of(declaration)?;
-        let parameters = children_of_kind(declaration, TYPE_PARAMETERS_KIND)
-            .into_iter()
-            .flat_map(|list| children_of_kind(list, TYPE_PARAMETER_KIND))
-            .collect::<Vec<_>>();
-        let type_parameters = parameters
-            .iter()
-            .map(|parameter| {
-                children_of_kind(*parameter, TYPE_IDENTIFIER_KIND)
-                    .first()
-                    .and_then(|name| source.get(name.byte_range()))
-                    .map(str::to_owned)
-            })
-            .collect::<Option<Vec<_>>>()?;
+        let parameters = type_parameter_nodes_of(declaration);
+        let type_parameters = type_parameter_names_of(&parameters, source)?;
         let bounded = parameters.iter().any(|parameter| {
             let mut cursor = parameter.walk();
             parameter
@@ -505,6 +510,24 @@ fn is_openable_context(declaration: Node<'_>, source: &str) -> bool {
     true
 }
 
+fn type_parameter_nodes_of(declaration: Node<'_>) -> Vec<Node<'_>> {
+    children_of_kind(declaration, TYPE_PARAMETERS_KIND)
+        .into_iter()
+        .flat_map(|list| children_of_kind(list, TYPE_PARAMETER_KIND))
+        .collect()
+}
+
+/// 型変数を宣言順に読む。読めない引数を飛ばすと、それ以降の番号がずれる。
+fn type_parameter_names_of(parameters: &[Node<'_>], source: &str) -> Option<Vec<String>> {
+    parameters
+        .iter()
+        .map(|parameter| {
+            let name = *children_of_kind(*parameter, TYPE_IDENTIFIER_KIND).first()?;
+            source.get(name.byte_range()).map(str::to_owned)
+        })
+        .collect()
+}
+
 /// `extension` は型の名前を宣言しないので含めない。
 const TYPE_DECLARATION_KEYWORDS: [&str; 5] = ["struct", "class", "enum", "actor", "protocol"];
 
@@ -512,9 +535,9 @@ const TYPE_DECLARATION_KEYWORDS: [&str; 5] = ["struct", "class", "enum", "actor"
 ///
 /// **壊れた木からは何も確定しない。** エラー回復で入れ子の宣言が直下へ移りうる。
 /// 直下の一覧に無いだけでは入れ子の証拠にもならないので、確認できた両方の位置を持つ。
-pub(crate) fn declaration_scopes_of(
+pub(crate) fn type_declarations_of(
     source: &str,
-) -> HashMap<SourcePosition, SwiftDeclarationScope> {
+) -> HashMap<SourcePosition, SwiftDeclarationHeader> {
     let Ok(tree) = SyntaxTree::from_source(source, Grammar::Swift) else {
         return HashMap::new();
     };
@@ -544,7 +567,17 @@ pub(crate) fn declaration_scopes_of(
             if name.kind() != TYPE_IDENTIFIER_KIND {
                 return None;
             }
-            Some((source_position_of(name, source)?, scope))
+            // protocol の主関連型は型宣言が束縛する型変数ではない。
+            let parameters = if declaration.kind() == TYPE_DECLARATION_KIND {
+                type_parameter_names_of(&type_parameter_nodes_of(declaration), source)
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Some((
+                source_position_of(name, source)?,
+                SwiftDeclarationHeader { scope, parameters },
+            ))
         })
         .collect()
 }
@@ -589,7 +622,7 @@ pub(crate) fn generated_declaration_scope(line: &str, character: usize) -> Swift
 
 /// Swift の関数・`init`・`deinit` 1 つ分の、単一化の可否を比べられる形。
 ///
-/// 関数名・引数の内部名・可視性を落とし、型変数を出現順に付け替える
+/// 関数名・引数の内部名・可視性を落とし、関数自身の型変数を出現順に付け替える
 /// （引数 → 戻り値 → 境界の順）。
 ///
 /// **引数のラベルは残す。** `func move(to x: Int)` の `to` は呼び出しの綴り
@@ -711,7 +744,7 @@ enum Throwing {
 /// （偽陽性）。読むのは hover の綴りと同じ読み手（[`SwiftCallable::from_spelling`]）で、
 /// 型名の綴りが揃う（Rust の `impl header` と同じ形）。
 ///
-/// **型の宣言の型変数（`struct Box<T>` の `<T>`）は持たない。** レシーバは名前（`Box`）で比べる。
+/// 型変数は拡張の綴りからは読めないため、レシーバを辿った宣言から補う（[`EnclosingReceiver`]）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SwiftEnclosingType {
     header: String,
@@ -731,6 +764,7 @@ type ReceiverConstraint = (Vec<String>, ConstraintRelation, SwiftType);
 
 /// 囲む宣言を、レシーバとして読んだ形。
 struct EnclosingReceiver {
+    parameters: Vec<String>,
     value: SwiftType,
     constraints: BTreeSet<ReceiverConstraint>,
     type_names: BTreeSet<String>,
@@ -757,6 +791,7 @@ impl EnclosingReceiver {
         let value = reader.receiver_type_of(declaration)?;
         let constraints = reader.receiver_constraints_of(declaration)?;
         Some(Self {
+            parameters: reader.receiver_parameters,
             value,
             constraints,
             type_names: reader.type_names,
@@ -810,6 +845,13 @@ impl MetatypeSuffix {
     }
 }
 
+/// エイリアスの代入や出現順への振り直しは、レシーバの宣言順を変えない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SwiftVariable {
+    Local(usize),
+    Receiver(usize),
+}
+
 /// 型 1 つ分の形。**書かれ方の違い（省略形・冗長な括弧）を落としてある。**
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum SwiftType {
@@ -819,10 +861,10 @@ enum SwiftType {
         /// `Const<Shop.Ledger>` の型引数は展開で消えうる。比較に残る型だけで失敗を決める。
         unknown_qualifier: bool,
     },
-    /// 関数が束縛した型変数。番号は出現順。
-    Parameter(usize),
+    /// 束縛元とその中での番号。
+    Parameter(SwiftVariable),
     /// 型変数の関連型（`T.Element`）。
-    Member(usize, Vec<String>),
+    Member(SwiftVariable, Vec<String>),
     /// `T.Type`。`P.Protocol` は existential 型を基底型に持つ。
     Metatype(Box<SwiftType>),
     /// `T?` / `Optional<T>`。
@@ -914,8 +956,8 @@ impl SwiftType {
         );
         let mut include = |child: &Self| shape.include_child(child.shape_with(parameter_shape));
         match self {
-            Self::Parameter(index) => return parameter_shape(*index),
-            Self::Member(..) => {}
+            Self::Parameter(SwiftVariable::Local(index)) => return parameter_shape(*index),
+            Self::Parameter(SwiftVariable::Receiver(_)) | Self::Member(..) => {}
             Self::Named { path, .. } => path
                 .iter()
                 .flat_map(|(_, arguments)| arguments)
@@ -974,7 +1016,7 @@ impl SwiftType {
         }
     }
 
-    /// 型変数 `Parameter(index)` を `arguments[index]` に置き換えた型。
+    /// エイリアスの型変数 `Parameter(Local(index))` を `arguments[index]` に置き換えた型。
     ///
     /// `None`: 型変数の関連型（`C.Element`）に、型変数でない型を当てることになったとき
     /// （関連型を選ばないと言えない。偽陰性側）、番号に当たる型引数が無いとき、
@@ -982,8 +1024,10 @@ impl SwiftType {
     fn substituted(&self, arguments: &[SwiftType]) -> Option<Self> {
         let each = |inner: &Self| inner.substituted(arguments).map(Box::new);
         Some(match self {
-            Self::Parameter(index) => arguments.get(*index)?.clone(),
-            Self::Member(index, members) => match arguments.get(*index)? {
+            Self::Parameter(SwiftVariable::Receiver(_))
+            | Self::Member(SwiftVariable::Receiver(_), _) => self.clone(),
+            Self::Parameter(SwiftVariable::Local(index)) => arguments.get(*index)?.clone(),
+            Self::Member(SwiftVariable::Local(index), members) => match arguments.get(*index)? {
                 Self::Parameter(bound) => Self::Member(*bound, members.clone()),
                 Self::Member(bound, outer) => {
                     Self::Member(*bound, outer.iter().chain(members).cloned().collect())
@@ -1148,8 +1192,14 @@ impl SwiftType {
     /// ことは無い（偽陰性側）。
     fn renumbered(self, renumber: &mut dyn FnMut(usize) -> usize) -> Self {
         match self {
-            Self::Parameter(index) => Self::Parameter(renumber(index)),
-            Self::Member(index, members) => Self::Member(renumber(index), members),
+            Self::Parameter(SwiftVariable::Receiver(_))
+            | Self::Member(SwiftVariable::Receiver(_), _) => self,
+            Self::Parameter(SwiftVariable::Local(index)) => {
+                Self::Parameter(SwiftVariable::Local(renumber(index)))
+            }
+            Self::Member(SwiftVariable::Local(index), members) => {
+                Self::Member(SwiftVariable::Local(renumber(index)), members)
+            }
             Self::Named {
                 path,
                 unknown_qualifier,
@@ -1228,7 +1278,7 @@ impl SwiftCallable {
         resolve: &dyn Fn(&str) -> Option<SwiftTypeResolution>,
         enclosing_type: Option<&SwiftEnclosingType>,
     ) -> Option<Self> {
-        let enclosing = match enclosing_type {
+        let mut enclosing = match enclosing_type {
             None => None,
             Some(enclosing) => Some(EnclosingReceiver::from_header(&enclosing.header, resolve)?),
         };
@@ -1243,6 +1293,9 @@ impl SwiftCallable {
             .find(|node| is_callable_kind(node.kind()))?;
 
         let mut reader = SwiftSpelling::new(&wrapped, resolve);
+        if let Some(receiver) = &mut enclosing {
+            reader.receiver_parameters = std::mem::take(&mut receiver.parameters);
+        }
         let mut callable = reader.callable_of(declaration)?;
         let mut type_names = reader.type_names;
         let mut refers_to_self = reader.refers_to_self;
@@ -1446,6 +1499,8 @@ pub(crate) fn enclosing_type_references_of(function: Node<'_>, source: &str) -> 
 #[derive(Clone, Copy)]
 enum TypePosition {
     Ordinary,
+    /// 囲む宣言の名前そのもの。型引数やメタタイプの基底からは束縛を引き継がない。
+    Receiver,
     /// 直後の `.Type` / `.Protocol` に渡す基底。透過的な括弧を挟んでも保持する。
     MetatypeBase,
 }
@@ -1454,6 +1509,8 @@ enum TypePosition {
 struct SwiftSpelling<'source> {
     source: &'source str,
     resolve: &'source dyn Fn(&str) -> Option<SwiftTypeResolution>,
+    /// レシーバの型宣言が束縛した型変数。宣言順を保ち、関数側の出現順には入れない。
+    receiver_parameters: Vec<String>,
     /// 関数が束縛した型変数の名前。宣言された順。
     declared: Vec<String>,
     /// 付け替えた型変数の名前。**番号の順**。
@@ -1475,6 +1532,7 @@ impl<'source> SwiftSpelling<'source> {
         Self {
             source,
             resolve,
+            receiver_parameters: Vec::new(),
             declared: Vec::new(),
             numbered: Vec::new(),
             type_names: BTreeSet::new(),
@@ -1713,7 +1771,8 @@ impl<'source> SwiftSpelling<'source> {
                 .collect(),
             None,
             numbered_before,
-        );
+            TypePosition::Ordinary,
+        )?;
         push_split_constraint(constraints, left, relation, right);
         Some(())
     }
@@ -1727,7 +1786,10 @@ impl<'source> SwiftSpelling<'source> {
         if name.kind() == TYPE_IDENTIFIER_KIND {
             let path = vec![(self.text(name)?.to_owned(), Vec::new())];
             let numbered_before = self.numbered.len();
-            return Some(self.path_type_of(path, Some(name), numbered_before));
+            return self.path_type_of(path, Some(name), numbered_before, TypePosition::Ordinary);
+        }
+        if name.kind() == "user_type" {
+            return self.type_in(name, TypePosition::Receiver);
         }
         self.type_of(name)
     }
@@ -1794,7 +1856,7 @@ impl<'source> SwiftSpelling<'source> {
 
     fn type_in(&mut self, node: Node<'_>, position: TypePosition) -> Option<SwiftType> {
         self.with_type_layers(1, |reader| match node.kind() {
-            "user_type" => reader.user_type_of(node),
+            "user_type" => reader.user_type_of(node, position),
             "metatype" | "bracket_qualified_type" => reader.metatype_of(node),
             "optional_type" => {
                 let wrapped = only_type_child_of(node)?;
@@ -1857,7 +1919,7 @@ impl<'source> SwiftSpelling<'source> {
         })
     }
 
-    fn user_type_of(&mut self, node: Node<'_>) -> Option<SwiftType> {
+    fn user_type_of(&mut self, node: Node<'_>, mut position: TypePosition) -> Option<SwiftType> {
         // 型引数を読むと番号が振られる。当てはめた後に振り直すので、読む前の数を覚える
         let numbered_before = self.numbered.len();
         let mut path = Vec::new();
@@ -1875,7 +1937,10 @@ impl<'source> SwiftSpelling<'source> {
                     // 単独の `Type` やバッククォート付きの名前はそのまま型名になる。
                     let suffix = MetatypeSuffix::from_spelling(name).filter(|_| !path.is_empty());
                     match suffix {
-                        Some(suffix) => suffixes.push(suffix),
+                        Some(suffix) => {
+                            position = TypePosition::MetatypeBase;
+                            suffixes.push(suffix);
+                        }
                         None if suffixes.is_empty() => {
                             path.push((name.to_owned(), None));
                             last_identifier = Some(child);
@@ -1884,6 +1949,8 @@ impl<'source> SwiftSpelling<'source> {
                     }
                 }
                 TYPE_ARGUMENTS_KIND if suffixes.is_empty() => {
+                    // 特殊化した拡張では、宣言の型変数をそのまま使うと具体型と食い違う。
+                    position = TypePosition::Ordinary;
                     path.last_mut()?.1 = Some(child);
                 }
                 _ => return None,
@@ -1903,7 +1970,7 @@ impl<'source> SwiftSpelling<'source> {
                     Some((name, types))
                 })
                 .collect::<Option<Vec<_>>>()?;
-            let base = reader.path_type_of(path, last_identifier, numbered_before);
+            let base = reader.path_type_of(path, last_identifier, numbered_before, position)?;
             Some(
                 suffixes
                     .into_iter()
@@ -1939,25 +2006,31 @@ impl<'source> SwiftSpelling<'source> {
     ///
     /// `position_node` は型名を尋ねる位置（パスの末尾の識別子）。ソースを読むときに残す。
     /// `numbered_before` はパスの型引数を読む前に振ってあった型変数の番号の数。
+    /// `position` がレシーバなら、同じ解決結果から宣言の型変数を引き継ぐ。
     fn path_type_of(
         &mut self,
         path: Vec<(String, Vec<SwiftType>)>,
         position_node: Option<Node<'_>>,
         numbered_before: usize,
-    ) -> SwiftType {
-        let Some(((head, head_arguments), rest)) = path.split_first() else {
-            return SwiftType::Tuple(Vec::new());
-        };
+        position: TypePosition,
+    ) -> Option<SwiftType> {
+        let ((head, head_arguments), rest) = path.split_first()?;
         if head == SELF_TYPE {
             self.refers_to_self = true;
-            return SwiftType::named(path);
+            return Some(SwiftType::named(path));
         }
-        if head_arguments.is_empty() && self.declared.contains(head) {
-            let index = self.parameter_index_of(head);
-            if rest.is_empty() {
-                return SwiftType::Parameter(index);
+        if let Some(index) = self.variable_of(head, head_arguments) {
+            if rest.iter().any(|(_, arguments)| !arguments.is_empty()) {
+                // Member は区切りごとの型引数を持てない。異なる特殊化を重ねない。
+                return None;
             }
-            return SwiftType::Member(index, rest.iter().map(|(name, _)| name.clone()).collect());
+            if rest.is_empty() {
+                return Some(SwiftType::Parameter(index));
+            }
+            return Some(SwiftType::Member(
+                index,
+                rest.iter().map(|(name, _)| name.clone()).collect(),
+            ));
         }
 
         let name = path
@@ -1967,7 +2040,7 @@ impl<'source> SwiftSpelling<'source> {
             .join(".");
         let resolution = (self.resolve)(&name);
         if let Some(opened) = Self::standard_sugar_of(resolution.as_ref(), &path) {
-            return opened;
+            return Some(opened);
         }
 
         if self.recording && !self.type_names.contains(&name) {
@@ -1979,15 +2052,18 @@ impl<'source> SwiftSpelling<'source> {
             }
         }
         self.type_names.insert(name);
-        match resolution {
+        Some(match resolution {
             None => SwiftType::named(path),
             Some(SwiftTypeResolution::Declared {
                 identity,
                 standard,
-                scope,
+                declaration,
             }) => {
+                if matches!(position, TypePosition::Receiver) {
+                    self.receiver_parameters = declaration.parameters;
+                }
                 let mut path = path;
-                let qualifier = qualifier_of(&path, standard, scope);
+                let qualifier = qualifier_of(&path, standard, declaration.scope);
                 if qualifier == SwiftQualifier::Module {
                     path.drain(..path.len() - 1);
                 }
@@ -2005,7 +2081,7 @@ impl<'source> SwiftSpelling<'source> {
                     }
                 }
             }
-        }
+        })
     }
 
     /// 開いた `typealias` に、パスの末尾の型引数を当てはめた型。
@@ -2072,8 +2148,21 @@ impl<'source> SwiftSpelling<'source> {
         }
     }
 
+    fn variable_of(&mut self, name: &str, arguments: &[SwiftType]) -> Option<SwiftVariable> {
+        if !arguments.is_empty() {
+            return None;
+        }
+        if self.declared.iter().any(|local| local == name) {
+            return Some(SwiftVariable::Local(self.parameter_index_of(name)));
+        }
+        self.receiver_parameters
+            .iter()
+            .position(|outer| outer == name)
+            .map(SwiftVariable::Receiver)
+    }
+
     fn parameter_type_of(&mut self, name: &str) -> SwiftType {
-        SwiftType::Parameter(self.parameter_index_of(name))
+        SwiftType::Parameter(SwiftVariable::Local(self.parameter_index_of(name)))
     }
 
     /// 型変数の番号。初めて現れた名前には次の番号を振る。
@@ -2353,7 +2442,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: true,
-            scope: SwiftDeclarationScope::Unknown,
+            declaration: SwiftDeclarationScope::Unknown.into(),
         })
     }
 
@@ -2362,7 +2451,7 @@ mod tests {
         Some(SwiftTypeResolution::Declared {
             identity: name.to_owned(),
             standard: false,
-            scope: SwiftDeclarationScope::Nested,
+            declaration: SwiftDeclarationScope::Nested.into(),
         })
     }
 
@@ -3367,7 +3456,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: false,
-            scope: SwiftDeclarationScope::Nested,
+            declaration: SwiftDeclarationScope::Nested.into(),
         }
     }
 
@@ -3376,7 +3465,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: true,
-            scope: SwiftDeclarationScope::Unknown,
+            declaration: SwiftDeclarationScope::Unknown.into(),
         }
     }
 
@@ -3409,7 +3498,7 @@ mod tests {
         SwiftTypeResolution::Declared {
             identity: identity.to_owned(),
             standard: false,
-            scope: SwiftDeclarationScope::FileLevel,
+            declaration: SwiftDeclarationScope::FileLevel.into(),
         }
     }
 
@@ -3460,10 +3549,93 @@ mod tests {
         assert_ne!(qualified, resolved_callable_of("func f(x: Date)", &table));
     }
 
+    /// 型変数の宣言順と、関数・エイリアスの変数との区別を調べるメンバー。
+    fn pair_member(header: &str, text: &str) -> SwiftCallable {
+        let mut declarations =
+            type_declarations_of("struct Pair<Key: Sequence, Value: Sequence> {}");
+        let position = SourcePosition::from_preceding_text(crate::test_support::line(1), "struct ");
+        let pair = SwiftTypeResolution::Declared {
+            identity: "Pair@decl".into(),
+            standard: false,
+            declaration: declarations.remove(&position).expect("Pair の型宣言"),
+        };
+        let table = [
+            ("Pair", pair),
+            (
+                "Flip",
+                opened_declaration("typealias Flip<A, B> = (B, A)", &[]),
+            ),
+        ];
+        SwiftCallable::from_spelling(
+            text,
+            &resolving(&table),
+            Some(&SwiftEnclosingType::new(header)),
+        )
+        .expect("メソッドの綴り")
+    }
+
+    #[test]
+    fn test_receiver_parameters_differ_by_slot_and_from_method_parameters() {
+        let read = |text| pair_member("Pair", text);
+        let first = read("func f<T>(_ x: Key, _ y: T)");
+        assert_ne!(first, read("func f<T>(_ x: Value, _ y: T)"));
+        assert_ne!(first, read("func f<T>(_ x: T, _ y: Key)"));
+        assert_eq!(first, read("func f<Value>(_ x: Key, _ y: Value)"));
+        assert_eq!(first.type_names(), &BTreeSet::from(["Pair".into()]));
+    }
+
+    #[test]
+    fn test_alias_expansion_renumbers_only_method_parameters() {
+        let read = |text| pair_member("Pair", text);
+        let expanded = read("func f<T, U>(_ x: Flip<(T, Key, Key.Element), U>)");
+        assert_eq!(
+            expanded,
+            read("func f<T, U>(_ x: (U, (T, Key, Key.Element)))")
+        );
+        assert_ne!(
+            expanded,
+            read("func f<T, U>(_ x: (U, (T, Key, Value.Element)))")
+        );
+        assert_eq!(
+            expanded.type_names(),
+            &BTreeSet::from(["Pair".into(), "Flip".into()])
+        );
+    }
+
+    #[test]
+    fn test_receiver_where_clause_uses_the_receivers_bindings_before_method_shadowing() {
+        let read = |header| pair_member(header, "func f<Key>(_ x: Key)");
+        let header = "Pair where Value.Element == Key";
+        let constrained = read(header);
+        assert_eq!(constrained, pair_member(header, "func f<T>(_ x: T)"));
+        assert_eq!(constrained.type_names(), &BTreeSet::from(["Pair".into()]));
+        assert_ne!(constrained, read("Pair where Value.Element == Value"));
+        assert_ne!(constrained, read("Pair"));
+    }
+
+    #[test]
+    fn test_receiver_parameters_are_not_inferred_from_type_arguments() {
+        let read = |header| pair_member(header, "func f() -> Value");
+        assert_eq!(read("Pair").type_names(), &BTreeSet::from(["Pair".into()]));
+        assert_eq!(
+            read("Pair<String, String>").type_names(),
+            &BTreeSet::from(["Pair".into(), "Value".into(), "String".into()])
+        );
+    }
+
+    #[test]
+    fn test_receiver_does_not_inherit_parameters_from_a_metatype_base() {
+        let member = pair_member("Pair.Type", "func f() -> Value");
+        assert_eq!(
+            member.type_names(),
+            &BTreeSet::from(["Pair".into(), "Value".into()])
+        );
+    }
+
     #[test]
     fn test_declaration_scopes_distinguish_nested_names_from_file_level_names() {
         let source = "struct Ledger {\n    struct Entry {}\n}\nprotocol Bag {\n    associatedtype Element\n}\nextension Ledger {}\n";
-        let positions = declaration_scopes_of(source);
+        let positions = type_declarations_of(source);
         let at = |row: usize, preceding: &str| {
             SourcePosition::from_preceding_text(
                 crate::line_number::LineNumber::new(row).expect("正の行番号"),
@@ -3474,10 +3646,13 @@ mod tests {
         assert_eq!(
             positions,
             HashMap::from([
-                (at(1, "struct "), SwiftDeclarationScope::FileLevel),
-                (at(2, "    struct "), SwiftDeclarationScope::Nested),
-                (at(4, "protocol "), SwiftDeclarationScope::FileLevel),
-                (at(5, "    associatedtype "), SwiftDeclarationScope::Nested),
+                (at(1, "struct "), SwiftDeclarationScope::FileLevel.into()),
+                (at(2, "    struct "), SwiftDeclarationScope::Nested.into()),
+                (at(4, "protocol "), SwiftDeclarationScope::FileLevel.into()),
+                (
+                    at(5, "    associatedtype "),
+                    SwiftDeclarationScope::Nested.into()
+                ),
             ])
         );
     }
@@ -3485,9 +3660,9 @@ mod tests {
     #[test]
     fn test_declaration_scopes_are_empty_for_a_broken_tree() {
         // `{` の欠けた `Ledger` から回復すると、入れ子の `Entry` がファイルの直下に付け直される
-        assert!(declaration_scopes_of("struct Ledger \n    struct Entry {}\n}\n").is_empty());
+        assert!(type_declarations_of("struct Ledger \n    struct Entry {}\n}\n").is_empty());
         // 対照: 閉じれば直下の宣言が返る
-        assert!(!declaration_scopes_of("struct Ledger {\n    struct Entry {}\n}\n").is_empty());
+        assert!(!type_declarations_of("struct Ledger {\n    struct Entry {}\n}\n").is_empty());
     }
 
     #[test]
@@ -3525,7 +3700,7 @@ mod tests {
         let ledger = SwiftTypeResolution::Declared {
             identity: "Ledger@shop".to_owned(),
             standard: false,
-            scope: SwiftDeclarationScope::Unknown,
+            declaration: SwiftDeclarationScope::Unknown.into(),
         };
         let book = opened("Shop.Ledger", &[("Shop.Ledger", ledger)]);
         let int = standard_at("@Int");
@@ -3551,11 +3726,11 @@ mod tests {
         };
 
         assert_eq!(
-            declaration_scopes_of(source),
+            type_declarations_of(source),
             HashMap::from([
-                (at(1, "class "), SwiftDeclarationScope::FileLevel),
-                (at(2, "enum "), SwiftDeclarationScope::FileLevel),
-                (at(3, "actor "), SwiftDeclarationScope::FileLevel),
+                (at(1, "class "), SwiftDeclarationScope::FileLevel.into()),
+                (at(2, "enum "), SwiftDeclarationScope::FileLevel.into()),
+                (at(3, "actor "), SwiftDeclarationScope::FileLevel.into()),
             ])
         );
     }
@@ -4105,7 +4280,7 @@ mod tests {
         let ledger = SwiftTypeResolution::Declared {
             identity: "Ledger@shop".to_owned(),
             standard: false,
-            scope: SwiftDeclarationScope::Unknown,
+            declaration: SwiftDeclarationScope::Unknown.into(),
         };
         let table = [
             ("Const", constant),
