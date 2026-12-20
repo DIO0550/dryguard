@@ -410,7 +410,7 @@ pub enum CallerDomainOverlap {
     /// **`OutsideProject` と分ける。** あちらは**範囲外だと確かめた**答えで、こちらは
     /// **確かめる術が無い**。利用者が直す先も違う（印の範囲 / 使うサーバ）。
     ProjectMembershipNotProvided,
-    /// どちらかのチャンクに数える参照元がない（Rust・Swift のテスト内の参照は除く）。
+    /// どちらかのチャンクに数える参照元がない（Rust・Swift・Java のテスト内の参照は除く）。
     NoReferences,
     /// 参照元は返ったが、パスとして読めない URI が混じっていた。
     UnreadableReferences,
