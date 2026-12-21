@@ -46,7 +46,7 @@ fi
 stage=$(mktemp -d "$bin_dir/.dryguard.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 trap 'exit 1' HUP INT TERM
-cd "$stage"
+cd -P "$stage"
 
 fetch_asset() {
     if [ -n "$mirror" ]; then

@@ -114,6 +114,20 @@ class InstallerTest(unittest.TestCase):
         self.assertTrue(self.dest.is_symlink())
         self.assertEqual(self.source.read_bytes(), b"pinned")
 
+    @unittest.skipIf(WINDOWS, "Checks physical path resolution in the shell installer")
+    def test_parent_component_after_symlink_uses_physical_directory(self):
+        actual = self.root / "actual"
+        (actual / "sub").mkdir(parents=True)
+        link = self.root / "link"
+        link.symlink_to(actual / "sub", target_is_directory=True)
+        self.dest = link / ".." / "bin" / self.source.name
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        binary = actual / "bin" / self.source.name
+        self.assertEqual(binary.read_bytes(), b"latest")
+        self.assertEqual(list(binary.parent.iterdir()), [binary])
+        self.assertFalse((self.root / "bin").exists())
+
     def test_directory_is_not_treated_as_destination_for_a_move(self):
         self.dest.mkdir(parents=True)
         self.assertNotEqual(self.install().returncode, 0)
