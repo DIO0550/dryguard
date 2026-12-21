@@ -5,6 +5,43 @@
 
 ## dryguard を入れる
 
+### スクリプトで導入する
+
+このリポジトリから OS に合うスクリプトを保存し、内容を確認した上で実行します。
+版を省略すると GitHub の最新の安定版を使います。例の `v0.1.0` は公開済みのタグに置き換えてください。
+取得できない場合や SHA-256 が一致しない場合は既存の CLI を残して失敗します。
+
+**Linux（glibc）・macOS** では x86_64 と ARM64 に対応します。
+`curl`、`tar`、`sha256sum` または `shasum` を用意し、[install.sh](../install.sh) を実行します。
+
+```sh
+sh install.sh
+export PATH="$HOME/.local/bin:$PATH"
+dryguard --version
+
+# 版と配置先を指定する場合
+sh install.sh --version v0.1.0 --bin-dir "$HOME/.local/bin"
+```
+
+**Windows x64** では PowerShell 7 以降で [install.ps1](../install.ps1) を実行します。
+
+```powershell
+./install.ps1
+$env:Path = "$HOME\.local\bin;$env:Path"
+dryguard --version
+
+# 版と配置先を指定する場合
+./install.ps1 -Version v0.1.0 -BinDir "$HOME\.local\bin"
+```
+
+どちらも既定ではホームの `.local/bin` に配置し、既存の通常ファイルを置き換えます。
+上の PATH 設定は現在のシェルだけに有効です。常用する場合はシェルの設定にも追加してください。
+オフラインでは信頼できるディレクトリの `download/vX.Y.Z/`（版を省略する場合は
+`latest/download/`）にアーカイブと `.sha256` を置き、その親の配布ルートを
+`--release-dir` または `-ReleaseDir` に渡します。言語サーバは別途導入してください。
+
+### 手動で導入する
+
 [GitHub Releases](https://github.com/DIO0550/dryguard/releases) に対象のリリースがある場合は、
 OS・CPU に合うアーカイブと同じ名前の `.sha256` を取得します。Linux / macOS は
 `dryguard-<target>.tar.gz`、Windows は `dryguard-<target>.zip` です。
