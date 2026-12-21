@@ -42,8 +42,24 @@ index の設定と比較します。CRLF と LF の差だけを許し、Git の�
 ## GitHub Actions
 
 [Rust 向けの PR ワークフロー例](../examples/github-actions/dryguard.yml) を
-対象リポジトリの `.github/workflows/` へコピーします。リポジトリの Actions 変数
-`DRYGUARD_REV` に、インストールする dryguard の完全なコミット SHA を設定してください。
+対象リポジトリの `.github/workflows/` へコピーし、Actions 変数 `DRYGUARD_VERSION` に
+[公開済みのタグ](https://github.com/DIO0550/dryguard/releases)（形式例 `v0.1.0`）を設定します。
+`uses` の SHA は導入処理を固定し、`version` は CLI の版を固定します。
+以前の `DRYGUARD_REV` はソースビルド用のコミット SHA なので、タグに置き換えてください。
+
+```yaml
+- uses: DIO0550/dryguard@f0f1abaac3cbeb0bf151417418de6ec58e55a8e4 # setup action
+  with:
+    version: ${{ vars.DRYGUARD_VERSION }}
+- run: dryguard --version
+```
+
+[Action](../action.yml) は Bash と Python 3.11 以降（`python`）を使います。
+配布対象のランナーに対応するアーカイブと `.sha256` を検証し、後続ステップの PATH に
+CLI を追加します。未指定・未公開の版や未対応の環境、検証エラーではジョブが失敗します。
+初回公開前は上のソースビルド手順を使えます。オフラインでは、信頼できるローカルの
+`download/vX.Y.Z/` に両ファイルを用意し、その `download` の親を `release-directory` で指定できます。
+
 GitHub が作った PR のマージ結果と、そのベースのコミットを比較する例です。
 Rust 以外に使う場合は、`--lang` と言語サーバの準備を対象に合わせて変更します。
 複数言語を `auto` で調べる場合は各言語のサーバを用意します。

@@ -1,11 +1,16 @@
 """ジョブが参照できる実行ファイルと、失敗時の PATH を確認する。"""
 
+import hashlib
+import io
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+import warnings
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "harness/release"))
@@ -88,3 +93,32 @@ class SetupTest(unittest.TestCase):
         source.touch()
         package(source, ROOT / "LICENSE", "x86_64-unknown-linux-gnu", self.assets)
         self.assert_rejected("executable")
+
+    def test_links_and_duplicate_names_are_rejected_with_valid_checksums(self):
+        tar = self.archive("x86_64-unknown-linux-gnu")
+        zipped = self.archive("x86_64-pc-windows-msvc", "dryguard.exe")
+        for link in (True, False):
+            with tarfile.open(tar, "w:gz") as archive:
+                entry = tarfile.TarInfo("dryguard")
+                if link:
+                    entry.type = tarfile.SYMTYPE
+                    entry.linkname = "outside"
+                    archive.addfile(entry)
+                else:
+                    entry.size = 1
+                    for _ in range(2):
+                        archive.addfile(entry, io.BytesIO(b"x"))
+            with zipfile.ZipFile(zipped, "w") as archive, warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                if link:
+                    entry = zipfile.ZipInfo("dryguard.exe")
+                    entry.external_attr = 0o120777 << 16
+                    archive.writestr(entry, "outside")
+                else:
+                    for _ in range(2):
+                        archive.writestr("dryguard.exe", b"x")
+            for path, system in [(tar, "Linux"), (zipped, "Windows")]:
+                with self.subTest(link=link, system=system):
+                    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+                    Path(f"{path}.sha256").write_bytes(f"{digest}  {path.name}\n".encode())
+                    self.assert_rejected("executable", system=system)
