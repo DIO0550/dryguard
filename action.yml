@@ -1,0 +1,19 @@
+name: Set up dryguard
+description: Install a verified dryguard release on the runner PATH
+inputs:
+  version:
+    description: Exact dryguard release tag (vX.Y.Z)
+    required: true
+  release-directory:
+    description: Optional local mirror containing download/<version>/ and its assets
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Install dryguard
+      shell: bash
+      env:
+        DRYGUARD_VERSION: ${{ inputs.version }}
+        DRYGUARD_RELEASE_DIR: ${{ inputs.release-directory }}
+      run: python -I "$GITHUB_ACTION_PATH/harness/setup/install.py"
