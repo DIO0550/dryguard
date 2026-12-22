@@ -106,6 +106,7 @@
 | `naming-vocabulary` | rules/naming.md「このツールの語彙を固定する」（同じものを別名で呼んだ） |
 | `test-assert-weak` | rules/testing.md「assert は『落ちうるか』で見る」 |
 | `test-coverage-gap` | rules/testing.md「振る舞いをテストする」（差分の中心がどのテストからも参照されていない） |
+| `test-flaky` | `.github/workflows/rust.yml` の `jdtls の Maven の取り込みを温める` ステップ（**コードが同じなのにテストの結果が変わる**。このステップが覆うのは、jdtls の Maven の取得の失敗だけ。外部からの取得・実サーバの状態・期限の来る位置に答えが依存する。見分ける問いは「**同じコミットをもう一度走らせると、結果が変わりうるか**」で、いつも通る弱い assert は `test-assert-weak`、いつも落ちる誤った期待値はここに入れない。`分類: なし` から昇格。pr-320 指摘 9・pr-359 指摘 2（期限）・pr-545 指摘 1・pr-628 指摘 3（jdtls）の 4 件で、いずれも `なし` のまま） |
 | `test-mock` | rules/testing.md「モックは使わない」 |
 | `duplication-test` | rules/testing.md「テスト用ヘルパーの置き場所」 |
 | `duplication-logic` | 同じ処理が 2 箇所に現れた（テスト以外） |
