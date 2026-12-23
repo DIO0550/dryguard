@@ -12,6 +12,8 @@
 取得できない場合や SHA-256 が一致しない場合は既存の CLI を残して失敗します。
 
 **Linux（glibc）・macOS** では x86_64 と ARM64 に対応します。
+Linux では `getconf GNU_LIBC_VERSION` で glibc を確認します。Alpine Linux などの musl 環境や
+glibc を確認できない環境では、ダウンロード前に停止します。
 `curl`、`tar`、`sha256sum` または `shasum` を用意し、[install.sh](../install.sh) を実行します。
 
 ```sh

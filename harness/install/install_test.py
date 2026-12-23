@@ -1,4 +1,4 @@
-"""Install the actual release format without publishing or requiring a network."""
+"""公開や通信を行わず、実際の配布形式でインストールを検証する。"""
 
 import hashlib
 import io
@@ -40,7 +40,7 @@ class InstallerTest(unittest.TestCase):
         self.source.write_bytes(b"pinned")
         package(self.source, ROOT / "LICENSE", TARGET, self.root / "download/v1.2.3")
 
-    def install(self, version=None):
+    def install(self, version=None, *, env=None):
         if WINDOWS:
             command = ["pwsh", "-NoProfile", "-File", ROOT / "install.ps1",
                        "-BinDir", self.dest.parent, "-ReleaseDir", self.root]
@@ -51,7 +51,21 @@ class InstallerTest(unittest.TestCase):
                        "--release-dir", self.root]
             if version is not None:
                 command.extend(["--version", version])
-        return subprocess.run(command, capture_output=True, text=True)
+        return subprocess.run(command, capture_output=True, text=True, env=env)
+
+    @unittest.skipUnless(platform.system() == "Linux", "Linux の libc 判定を検証する")
+    def test_non_glibc_linux_is_rejected_before_creating_the_destination(self):
+        # 配布対象の Linux と同じ CPU で、libc の判定結果だけを切り替える。
+        probe = self.root / "getconf"
+        env = dict(os.environ, PATH=f"{self.root}{os.pathsep}{os.environ['PATH']}")
+        for response in ("echo musl", "exit 1"):
+            with self.subTest(response=response):
+                probe.write_text(f"#!/bin/sh\n{response}\n")
+                probe.chmod(0o755)
+                result = self.install(env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("glibc", result.stderr)
+                self.assertFalse(self.dest.parent.exists())
 
     def test_latest_install_and_pinned_update(self):
         for version, expected in [(None, b"latest"), ("v1.2.3", b"pinned")]:

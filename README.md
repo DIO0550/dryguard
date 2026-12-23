@@ -18,7 +18,7 @@ AI コーディングエージェントは、テキスト的に似たコード�
 ## インストール
 
 [GitHub Releases](https://github.com/DIO0550/dryguard/releases) に公開済みの CLI は、
-Linux・macOS なら [install.sh](install.sh)、Windows x64 なら [install.ps1](install.ps1) で取得できます。
+Linux（glibc）・macOS なら [install.sh](install.sh)、Windows x64 なら [install.ps1](install.ps1) で取得できます。
 [版の指定と PATH の設定、公開前のビルド手順](docs/integration.md#dryguard-を入れる) を参照してください。
 
 ## 差別化ポイント

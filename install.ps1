@@ -1,4 +1,4 @@
-# Install dryguard on Windows x64 using PowerShell 7 or later.
+# PowerShell 7 以降で Windows x64 向けの dryguard を導入する。
 #Requires -Version 7.0
 [CmdletBinding()]
 param(

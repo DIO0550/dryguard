@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install a dryguard release without a Rust toolchain.
+# Rust ツールチェーンを使わずに配布版の dryguard を導入する。
 set -eu
 
 fail() {
@@ -28,7 +28,18 @@ while [ "$#" -gt 0 ]; do
     shift 2
 done
 
-case "$(uname -s)/$(uname -m)" in
+system=$(uname -s)
+if [ "$system" = Linux ]; then
+    # Linux 向けの配布物は glibc 用。判定できない場合も既存の CLI を保護する。
+    libc=$(getconf GNU_LIBC_VERSION 2>/dev/null) ||
+        fail 'Cannot verify glibc with getconf. Linux releases require glibc (musl is unsupported).'
+    case "$libc" in
+        'glibc '[0-9]*) ;;
+        *) fail 'Unsupported libc. Linux releases require glibc. musl is not supported.' ;;
+    esac
+fi
+
+case "$system/$(uname -m)" in
     Linux/x86_64) target=x86_64-unknown-linux-gnu ;;
     Linux/aarch64|Linux/arm64) target=aarch64-unknown-linux-gnu ;;
     Darwin/x86_64) target=x86_64-apple-darwin ;;
@@ -69,7 +80,7 @@ else
 fi
 cmp -s actual.sha256 "$archive.sha256" || fail "SHA-256 verification failed for $archive"
 
-# Stream a single regular member to a fixed path. Ignore all other archive paths.
+# 指定した通常ファイルだけを固定の出力先に取り出し、ほかのパスは展開しない。
 members=$(tar -tzf "$archive" dryguard) || fail 'Cannot read dryguard archive'
 [ "$members" = dryguard ] || fail 'Expected a single dryguard executable'
 listing=$(tar -tvzf "$archive" dryguard) || fail 'Cannot inspect dryguard'
