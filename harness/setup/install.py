@@ -1,4 +1,4 @@
-"""Install one release into this GitHub Actions job. Uses only the standard library."""
+"""Python 標準ライブラリを使い、指定した版の dryguard をこのジョブに導入する。"""
 
 import hashlib
 import os
@@ -37,7 +37,7 @@ def verify(archive, checksum):
 
 
 def extract_executable(archive, binary):
-    # Read only the named member. Never extract archive paths into the runner.
+    # 展開先は固定し、アーカイブから指定した名前の実行ファイルだけを読み出す。
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as package:
             files = [entry for entry in package.infolist() if entry.filename == binary.name]
