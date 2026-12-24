@@ -15,6 +15,12 @@ AI コーディングエージェントは、テキスト的に似たコード�
 | `DO-NOT-EXTRACT` | 構造は似ているが依存先・呼び出し元のドメインが別。偶発的重複 |
 | `REVIEW` | 中間ケース。人間の判断が要る |
 
+## インストール
+
+[GitHub Releases](https://github.com/DIO0550/dryguard/releases) に公開済みの CLI は、
+Linux（glibc）・macOS なら [install.sh](install.sh)、Windows x64 なら [install.ps1](install.ps1) で取得できます。
+[版の指定と PATH の設定、公開前のビルド手順](docs/integration.md#dryguard-を入れる) を参照してください。
+
 ## 差別化ポイント
 
 1. **「共通化するな」を言える。** 検出だけのツールは重複を報告するだけで、共通化の是非は判断しない
