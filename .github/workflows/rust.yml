@@ -190,6 +190,10 @@ jobs:
           test -x "$jdtls_home/bin/jdtls"
           echo "$jdtls_home/bin" >> "$GITHUB_PATH"
 
+      # Maven Central に届かない回を、コードの失敗と見分けられるところで試し直して落とす。
+      - name: jdtls の Maven の取り込みを温める
+        run: bash harness/ci/warm-jdtls-maven.sh
+
       - name: cargo test (LSP)
         run: cargo test -- --ignored
 

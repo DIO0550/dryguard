@@ -7,6 +7,7 @@
 | --- | --- | --- |
 | `pr-body-diff.sh` | PR 本文が宣言した差分規模と、実際の差分の食い違い | `.github/workflows/pr-body.yml` |
 | `pr-body-diff-test.sh` | 上のスクリプト自身の壊れ | 同上（検査の前に走らせる） |
+| `warm-jdtls-maven.sh` | jdtls が Maven のプラグインを取れず `pom.xml` を取り込めないこと（3 回まで試し直す） | `.github/workflows/rust.yml`（`cargo test (LSP)` の直前） |
 
 ## 本文に置く宣言
 
