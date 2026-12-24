@@ -16,20 +16,17 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
 
-      - name: Install dryguard
-        env:
-          DRYGUARD_REV: ${{ vars.DRYGUARD_REV }}
-        run: |
-          if ! [[ "$DRYGUARD_REV" =~ ^[0-9a-f]{40}$ ]]; then
-            echo 'Set DRYGUARD_REV to a full dryguard commit SHA.' >&2
-            exit 2
-          fi
-          rustup toolchain install stable --profile minimal --no-self-update
-          cargo +stable install --locked --git https://github.com/DIO0550/dryguard.git \
-            --rev "$DRYGUARD_REV" --root "$RUNNER_TEMP/dryguard"
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - uses: DIO0550/dryguard@f0f1abaac3cbeb0bf151417418de6ec58e55a8e4 # setup action
+        with:
+          version: ${{ vars.DRYGUARD_VERSION }}
+      - run: dryguard --version
 
       - name: Install Rust language server
         run: |
+          rustup toolchain install stable --profile minimal --no-self-update
           rustup component add rust-analyzer rust-src
           rust-analyzer --version
 
@@ -37,5 +34,5 @@ jobs:
         env:
           DRYGUARD_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          "$RUNNER_TEMP/dryguard/bin/dryguard" check --diff "$DRYGUARD_BASE" \
+          dryguard check --diff "$DRYGUARD_BASE" \
             --lang rust --fail-on do-not-extract

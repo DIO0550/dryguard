@@ -1,0 +1,52 @@
+name: Test setup action
+
+on:
+  pull_request:
+    paths:
+      - 'action.yml'
+      - 'harness/setup/**'
+      - 'harness/release/**'
+      - '.github/workflows/setup-dryguard.yml'
+      - 'examples/github-actions/dryguard.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            binary: dryguard
+          - os: macos-15
+            target: aarch64-apple-darwin
+            binary: dryguard
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            binary: dryguard.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s harness/setup -p '*_test.py'
+      - name: Package the CLI without publishing a release
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          BINARY: ${{ matrix.binary }}
+        run: |
+          cargo build --locked
+          python harness/release/package.py "target/debug/$BINARY" LICENSE "$TARGET" mirror/download/v0.1.0
+      - uses: ./
+        with:
+          version: v0.1.0
+          release-directory: mirror
+      - name: Run the installed CLI from PATH
+        run: dryguard --version
