@@ -2,9 +2,8 @@ name: Release dryguard
 
 on:
   push:
+    # 大きな差分でも版変更を見落とさないよう、push は paths で絞らない。
     branches: [main]
-    # タグ push には paths フィルターが適用されない。
-    paths: ['Cargo.toml']
     tags: ['v[0-9]*']
   pull_request:
     paths:
@@ -26,13 +25,17 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          # 複数コミットの push でもイベント直前の Cargo.toml と比較する。
-          fetch-depth: 0
+          sparse-checkout: harness/release
       - name: Tag the pushed commit when package.version changes
         id: version
         env:
           BEFORE: ${{ github.event.before }}
-        run: python3 harness/release/version_tag.py "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+        run: |
+          # 複数コミットの push でも全履歴を取得せずに直前の版を読む。
+          if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
+          python3 harness/release/version_tag.py "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   # GITHUB_TOKEN によるタグ作成は push イベントで別の実行を起動しない。
   # PR と手動タグでは version_tag をスキップしてもビルドする。
