@@ -2,6 +2,8 @@ name: Release dryguard
 
 on:
   push:
+    # 大きな差分でも版変更を見落とさないよう、push は paths で絞らない。
+    branches: [main]
     tags: ['v[0-9]*']
   pull_request:
     paths:
@@ -12,7 +14,38 @@ permissions:
   contents: read
 
 jobs:
+  version_tag:
+    name: Tag changed CLI version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          sparse-checkout: harness/release
+      - name: Tag the pushed commit when package.version changes
+        id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # 複数コミットの push でも全履歴を取得せずに直前の版を読む。
+          if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            git fetch --no-tags --depth=1 origin "$BEFORE"
+          fi
+          python3 harness/release/version_tag.py "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  # GITHUB_TOKEN によるタグ作成は push イベントで別の実行を起動しない。
+  # PR と手動タグでは version_tag をスキップしてもビルドする。
   build:
+    needs: version_tag
+    if: >-
+      !cancelled() && !failure() &&
+      (github.event_name == 'pull_request' ||
+       (github.ref_type == 'tag' && !github.event.deleted) ||
+       needs.version_tag.outputs.tag != '')
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -70,8 +103,10 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [version_tag, build]
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.build.result == 'success' &&
+      (github.ref_type == 'tag' || needs.version_tag.outputs.tag != '')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -99,7 +134,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ needs.version_tag.outputs.tag || github.ref_name }}
           BUILT_COMMIT: ${{ needs.build.outputs.built_commit }}
         run: |
           tag_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha)
