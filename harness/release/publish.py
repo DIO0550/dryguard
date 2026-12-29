@@ -1,0 +1,72 @@
+"""同じタグの Release があれば未添付の配布物だけを追加する。"""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+
+def missing_files(archive: Path, assets: dict) -> list[Path]:
+    checksum = archive.with_name(archive.name + ".sha256")
+    pair = [archive, checksum]
+    missing = [path for path in pair if path.name not in assets]
+    for path in pair:
+        if path.name in assets:
+            state = assets[path.name]["state"]
+            if state != "uploaded":
+                raise ValueError(f"Incomplete release asset: {path.name} ({state})")
+    if len(missing) != 1:
+        return missing
+
+    # 再ビルドで圧縮時刻などが変わる。既存の片方を基準に組を揃える。
+    existing = checksum if archive in missing else archive
+    digest = assets[existing.name].get("digest")
+    if not digest or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise ValueError(f"Cannot verify SHA-256 digest for {existing.name}")
+    if existing == archive:
+        checksum.write_bytes(f"{digest[7:]}  {archive.name}\n".encode("ascii"))
+    elif digest != "sha256:" + hashlib.sha256(checksum.read_bytes()).hexdigest():
+        raise ValueError(f"Checksum mismatch: {checksum.name} does not match this build")
+    return missing
+
+
+def release_command(tag: str, dist: Path, pages: list) -> list[str]:
+    if not pages or not all(isinstance(page, list) for page in pages):
+        raise ValueError("Invalid release list")
+    releases = []
+    for page in pages:
+        for release in page:
+            if not isinstance(release["tag_name"], str):
+                raise ValueError("Invalid tag name")
+            if release["tag_name"] == tag:
+                releases.append(release)
+    if not releases:
+        return ["gh", "release", "create", tag, *map(str, sorted(dist.iterdir())),
+                "--verify-tag", "--generate-notes"]
+    if len(releases) > 1:
+        raise ValueError(f"Multiple releases for {tag}")
+
+    if not isinstance(releases[0]["assets"], list):
+        raise ValueError("Invalid release assets")
+    assets = {asset["name"]: asset for asset in releases[0]["assets"]}
+    files = []
+    for archive in sorted(dist.iterdir()):
+        if archive.name.endswith((".tar.gz", ".zip")):
+            files.extend(missing_files(archive, assets))
+    if not files:
+        return []
+    return ["gh", "release", "upload", tag, *map(str, files)]
+
+
+if __name__ == "__main__":
+    # 一覧なら下書きも含まれる。API エラーは未作成と区別して停止する。
+    pages = subprocess.check_output([
+        "gh", "api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100",
+    ])
+    command = release_command(os.environ["RELEASE_TAG"], Path("release"), json.loads(pages))
+    if command:
+        subprocess.run(command, check=True)
+    else:
+        print("All release assets are already uploaded.")
