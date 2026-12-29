@@ -32,7 +32,7 @@ def missing_files(archive: Path, assets: dict) -> list[Path]:
     return missing
 
 
-def release_command(tag: str, dist: Path, pages: list) -> list[str]:
+def release_assets(tag: str, pages: list) -> dict | None:
     if not pages or not all(isinstance(page, list) for page in pages):
         raise ValueError("Invalid release list")
     releases = []
@@ -43,30 +43,48 @@ def release_command(tag: str, dist: Path, pages: list) -> list[str]:
             if release["tag_name"] == tag:
                 releases.append(release)
     if not releases:
-        return ["gh", "release", "create", tag, *map(str, sorted(dist.iterdir())),
-                "--verify-tag", "--generate-notes"]
+        return None
     if len(releases) > 1:
         raise ValueError(f"Multiple releases for {tag}")
 
-    if not isinstance(releases[0]["assets"], list):
+    assets = releases[0]["assets"]
+    if not isinstance(assets, list):
         raise ValueError("Invalid release assets")
-    assets = {asset["name"]: asset for asset in releases[0]["assets"]}
-    files = []
-    for archive in sorted(dist.iterdir()):
-        if archive.name.endswith((".tar.gz", ".zip")):
-            files.extend(missing_files(archive, assets))
-    if not files:
-        return []
-    return ["gh", "release", "upload", tag, *map(str, files)]
+    return {asset["name"]: asset for asset in assets}
+
+
+def publish(tag: str, dist: Path, read_pages, write) -> None:
+    assets = release_assets(tag, read_pages())
+    files = sorted(dist.iterdir())
+    if assets is None:
+        write(["gh", "release", "create", tag, *map(str, files), "--verify-tag", "--generate-notes"])
+        return
+
+    archives = [path for path in files if path.name.endswith((".tar.gz", ".zip"))]
+    pending = [path for archive in archives for path in missing_files(archive, assets)]
+    if not pending:
+        print("All release assets are already uploaded.")
+        return
+
+    # 同名アーカイブの追加が競合したとき、検証ファイルだけが残るのを防ぐ。
+    upload = ["gh", "release", "upload", tag]
+    missing_archives = [path for path in archives if path in pending]
+    if missing_archives:
+        write([*upload, *map(str, missing_archives)])
+        assets = release_assets(tag, read_pages())
+        if assets is None or any(path.name not in assets for path in archives):
+            raise ValueError(f"Expected archives not found after upload to {tag}")
+        pending = [path for archive in archives for path in missing_files(archive, assets)]
+    if pending:
+        write([*upload, *map(str, pending)])
+
+
+def read_pages() -> list:
+    # 一覧なら下書きも含まれる。API エラーは未作成と区別して停止する。
+    return json.loads(subprocess.check_output([
+        "gh", "api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100",
+    ]))
 
 
 if __name__ == "__main__":
-    # 一覧なら下書きも含まれる。API エラーは未作成と区別して停止する。
-    pages = subprocess.check_output([
-        "gh", "api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100",
-    ])
-    command = release_command(os.environ["RELEASE_TAG"], Path("release"), json.loads(pages))
-    if command:
-        subprocess.run(command, check=True)
-    else:
-        print("All release assets are already uploaded.")
+    publish(os.environ["RELEASE_TAG"], Path("release"), read_pages, subprocess.check_call)

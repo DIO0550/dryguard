@@ -6,7 +6,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from package import package
-from publish import release_command
+from publish import publish
+
+
+def release_command(tag: str, dist: Path, pages: list) -> list[str]:
+    commands = []
+    publish(tag, dist, lambda: pages, commands.append)
+    if not commands:
+        return []
+    command, = commands
+    return command
 
 
 def uploaded(path: Path) -> dict:
@@ -49,19 +58,40 @@ class PublishTest(unittest.TestCase):
             "--verify-tag", "--generate-notes",
         ])
 
-    def test_empty_draft_on_next_page_gets_files_without_publishing(self) -> None:
-        pages = [[{"tag_name": "v2"}], [{"tag_name": "v1", "draft": True, "assets": []}]]
-        self.assertEqual(release_command("v1", self.dist, pages), [
-            "gh", "release", "upload", "v1", str(self.archive), str(self.checksum),
+    def test_draft_on_next_page_gets_archive_then_checksum(self) -> None:
+        draft = {"tag_name": "v1", "draft": True, "assets": []}
+        pages = iter([[[{"tag_name": "v2"}], [draft]],
+                      [[{**draft, "assets": [uploaded(self.archive)]}]]])
+        commands = []
+        publish("v1", self.dist, lambda: next(pages), commands.append)
+        self.assertEqual(commands, [
+            ["gh", "release", "upload", "v1", str(self.archive)],
+            ["gh", "release", "upload", "v1", str(self.checksum)],
         ])
 
-    def test_only_missing_pair_is_uploaded(self) -> None:
+    def test_conflict_stops_before_checksum_and_retry_uses_winning_archive(self) -> None:
         archive = self.dist / "dryguard-windows.zip"
         archive.write_bytes(b"zip")
         checksum = archive.with_suffix(".zip.sha256")
         checksum.write_bytes(b"checksum")
-        command = self.existing(uploaded(self.archive), uploaded(self.checksum))
-        self.assertEqual(command, ["gh", "release", "upload", "v1", str(archive), str(checksum)])
+        assets = [uploaded(self.archive), uploaded(self.checksum)]
+        pages = [[{"tag_name": "v1", "assets": assets}]]
+
+        def conflict(command: list[str]) -> None:
+            self.assertEqual(command, ["gh", "release", "upload", "v1", str(archive)])
+            raise FileExistsError(archive.name)
+
+        with self.assertRaises(FileExistsError):
+            publish("v1", self.dist, lambda: pages, conflict)
+
+        digest = hashlib.sha256(b"other build").hexdigest()
+        assets.append({**uploaded(archive), "digest": "sha256:" + digest})
+        self.assertEqual(self.existing(*assets), ["gh", "release", "upload", "v1", str(checksum)])
+        self.assertEqual(checksum.read_bytes(), f"{digest}  {archive.name}\n".encode("ascii"))
+
+    def test_missing_archive_after_upload_blocks_checksum(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not found"):
+            self.existing()
 
     def test_complete_release_needs_no_write_even_after_rebuild(self) -> None:
         assets = [uploaded(self.archive), uploaded(self.checksum), {"name": "manual.pdf"}]
@@ -77,8 +107,12 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.checksum.read_bytes(), expected)
 
     def test_matching_checksum_allows_archive_upload(self) -> None:
-        self.assertEqual(self.existing(uploaded(self.checksum)),
-                         ["gh", "release", "upload", "v1", str(self.archive)])
+        checksum = uploaded(self.checksum)
+        pages = iter([[[{"tag_name": "v1", "assets": [checksum]}]],
+                      [[{"tag_name": "v1", "assets": [checksum, uploaded(self.archive)]}]]])
+        commands = []
+        publish("v1", self.dist, lambda: next(pages), commands.append)
+        self.assertEqual(commands, [["gh", "release", "upload", "v1", str(self.archive)]])
 
     def test_conflicting_checksum_blocks_archive_upload(self) -> None:
         asset = uploaded(self.checksum)
