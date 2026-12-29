@@ -52,7 +52,7 @@ jobs:
       - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
         with:
           python-version: '3.12'
-      - name: Test packaging
+      - name: Test packaging and release publishing
         run: python -m unittest discover -s harness/release -p '*_test.py'
       - name: Build
         run: |
@@ -76,6 +76,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          ref: ${{ needs.build.outputs.built_commit }}
+          persist-credentials: false
+          path: source
+          sparse-checkout: harness/release
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: dryguard-*
@@ -101,4 +107,4 @@ jobs:
             echo 'The tag no longer points to the built commit.' >&2
             exit 1
           fi
-          gh release create "$RELEASE_TAG" release/* --verify-tag --generate-notes
+          python3 source/harness/release/publish.py
