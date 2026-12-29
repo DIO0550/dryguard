@@ -1,6 +1,6 @@
 [package]
 name = "dryguard"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "構造の似たコードが偶発的な重複かどうかを、型・依存・参照の意味情報から理由付きで判定する CLI"
